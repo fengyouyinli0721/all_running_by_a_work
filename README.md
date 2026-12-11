@@ -7,6 +7,8 @@
 ## 能做什么
 
 - 本地 Web 控制台：提交、观察、取消和重试任务；多个窗口实时看到同一状态。
+- 图形化并行指挥台：默认同时选中 Codex 与 DSH Agent，一次提交会并行创建两条独立任务；每条任务保留自己的 worker、输出、会话和失败重试状态。
+- Agent 管理：在控制台新增、编辑、启用/停用和删除 Agent 配置，可为每个 Agent 指定 Codex/DSH 通道、默认模型和 worker。
 - DSH Host bundle：注册 `araw_status`、`araw_submit`、`araw_task`、`araw_cancel`、`araw_retry`、`araw_continue` 六个 Agent 工具。
 - 固定数量工作槽位：默认 3 个，可在 1–16 之间设置；同一槽位一次执行一个任务。
 - 默认隔离：每个任务从干净 Git HEAD 建立独立 `araw/<task-id>` 分支和 worktree，避免互相覆盖。可在界面或工具参数显式选择共享目录；同一共享目录仍会串行执行。
@@ -25,6 +27,10 @@
 Codex 使用本机已配置的账户和 `~/.codex` 配置。仓库不包含 API 凭据，也不代替 Codex 登录。
 
 ## Windows 快速开始
+
+双击项目根目录的 **`Start-Command-Center.cmd`**。它会在后台启动服务并打开图形指挥台；已有新版服务时直接复用。之后只需选择项目、勾选 Agent、输入指令并点“发送给所选 Agent”。点击“＋新增 Agent”可添加 Codex 或 DSH Agent，配置会在窗口间共享并在重启后保留。
+
+若需要手动启动或排查问题：
 
 ```powershell
 # 从项目目录启动；会依次尝试本地 npm CLI、Windows Store Codex 和 PATH
@@ -48,6 +54,10 @@ node .\src\cli.mjs doctor
 ```
 
 `open --windows 3` 会打开三个按 worker 筛选的控制台。浏览器可按其设置打开为标签页；界面中的“独立窗口”按钮也可打开单个 worker 或任务。
+
+控制台默认包含两个 Agent：`codex-main` 使用 Codex CLI，`dsh-host` 使用本机 DSH 的 headless JSON runner。Agent 配置持久化在 `%USERPROFILE%\.all-running-by-a-work\agents.json`；新增 Agent 后可以在一次提交中勾选多个 Agent 并行派发。DSH Agent 要求本机可执行 `dsh --profile headless --json`；找不到时可设置 `DSH_CLI_PATH` 指向 DSH CLI 或其 `lib/bin.js`。
+
+DSH CLI 使用自己 `headless` profile 的账户、工具及模型，不会复制 DSH 桌面聊天的隐藏上下文。当前 DSH CLI 版本需要 Node.js 24.9+；仅使用 Codex 队列时服务仍支持 Node.js 22+。DSH 会话 ID 保存在任务的 `threadId` 字段，详情中的“提交下一轮”可继续同一 DSH session。界面中的模型覆盖仅用于 Codex。
 
 默认 90 次调用交接，可通过 `start --turn-limit 90` 修改（1–100）。这个数字统计控制台发起的 Codex 调用次数，不是模型内部工具调用数，也不能修改 DSH 自身的轮次上限。每个任务只执行一次显式指令；后续任务需要通过窗口、CLI 或 DSH 工具提交，不会无限自发续跑。
 

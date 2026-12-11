@@ -11,10 +11,14 @@ if (location.hash) history.replaceState(null, '', location.pathname + location.s
 const query = new URLSearchParams(location.search);
 let selectedTaskId = query.get('task') || '';
 let workerFilter = query.get('worker') || '';
+let selectedAgentIds = new Set();
+let agentSelectionInitialized = false;
+let dispatchResults = [];
+const dispatchRetries = new Map();
 const draftKey = 'araw.draft';
 const statusNames = { queued: '排队中', preparing: '准备中', running: '运行中', succeeded: '完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
-let state = { tasks: [], workers: [], settings: {} };
+let state = { tasks: [], workers: [], settings: {}, agents: [] };
 let streamController;
 let reconnectTimer;
 let streamGeneration = 0;
@@ -97,6 +101,7 @@ function submissionError(error) {
 function outputText(event) {
   const value = event?.value;
   if (typeof value === 'string') return value;
+  if (typeof value?.text === 'string') return value.type && value.type !== 'text' ? `[${value.type}] ${value.text}` : value.text;
   if (typeof value?.item?.text === 'string') return value.item.text;
   if (typeof value?.item?.command === 'string') return `$ ${value.item.command}`;
   try { return JSON.stringify(value) || ''; } catch { return ''; }
@@ -111,11 +116,137 @@ function rememberOutput(event) {
 function taskOutput(task, count = 4) {
   const output = task.result?.lastMessage || task.result?.text || task.result?.message;
   const recent = (outputCache.get(task.id) || []).map(outputText).filter(Boolean).slice(-count).join('\n');
-  return [output, recent && (!output || !recent.endsWith(String(output)) ? recent : '')].filter(Boolean).join('\n\n');
+  return [output, recent && (!output || !recent.includes(String(output)) ? recent : '')].filter(Boolean).join('\n\n');
 }
 function visibleTasks() {
   if (selectedTaskId) return state.tasks.filter(task => task.id === selectedTaskId);
   return state.tasks.filter(task => !workerFilter || task.workerId === workerFilter).slice().reverse();
+}
+const agentKindNames = { codex: 'Codex', dsh: 'DSH Agent' };
+function agentFor(id) { return (state.agents || []).find(agent => agent.id === id); }
+function renderMetrics() {
+  const tasks = state.tasks;
+  const active = tasks.filter(task => ['preparing', 'running'].includes(task.status)).length;
+  const queued = tasks.filter(task => task.status === 'queued').length;
+  const succeeded = tasks.filter(task => task.status === 'succeeded').length;
+  const attention = tasks.filter(task => ['failed', 'interrupted'].includes(task.status)).length;
+  $('metric-active').textContent = active;
+  $('metric-queued').textContent = queued;
+  $('metric-succeeded').textContent = succeeded;
+  $('metric-attention').textContent = attention;
+  $('metric-workers').textContent = state.workers.length;
+  $('command-sync').textContent = connected ? '实时同步' : (lastSync ? `最后同步 ${lastSync}` : '等待同步');
+  const channels = ['codex', 'dsh'].map(kind => {
+    const channelTasks = tasks.filter(task => (task.runnerKind || agentFor(task.agentId)?.kind || 'codex') === kind);
+    const running = channelTasks.filter(task => ['preparing', 'running'].includes(task.status)).length;
+    const queued = channelTasks.filter(task => task.status === 'queued').length;
+    const completed = channelTasks.filter(task => task.status === 'succeeded').length;
+    const node = element('div', `agent-lane ${kind}`);
+    const heading = element('div', 'agent-lane-heading');
+    heading.append(element('strong', '', `${agentKindNames[kind]} 通道`), element('span', '', `${running} 运行 · ${queued} 排队 · ${completed} 完成`));
+    node.append(heading);
+    const recent = element('div', 'agent-lane-tasks');
+    recent.append(...channelTasks.slice(-3).reverse().map(task => button(`${statusNames[task.status] || task.status} · ${task.title || task.id.slice(0, 8)}`, 'select-task', task.id, 'ghost small')));
+    if (!channelTasks.length) recent.append(element('span', 'hint', '等待此通道的首个任务'));
+    node.append(recent);
+    return node;
+  });
+  $('agent-lanes').replaceChildren(...channels);
+}
+function renderAgents() {
+  const agents = Array.isArray(state.agents) ? state.agents : [];
+  ensureAgentSelection();
+  if (agentSelectionInitialized) selectedAgentIds = new Set([...selectedAgentIds].filter(id => agents.some(agent => agent.id === id && agent.enabled !== false)));
+  $('agent-summary').textContent = `${agents.filter(agent => agent.enabled !== false).length} 个已启用 · ${agents.length} 个配置 · 勾选项会并行派发`;
+  const choices = agents.map(agent => {
+    const label = element('label', `agent-choice ${agent.kind || ''}`);
+    const input = element('input'); input.type = 'checkbox'; input.value = agent.id; input.checked = selectedAgentIds.has(agent.id); input.disabled = agent.enabled === false;
+    label.append(input, element('span', '', `${agent.name || agent.id} · ${agentKindNames[agent.kind] || agent.kind}`));
+    return label;
+  });
+  $('agent-picker').replaceChildren(...(choices.length ? choices : [element('span', 'hint', '未连接 Agent 配置。')]));
+  const nodes = agents.map(agent => {
+    const node = element('article', `agent-card ${agent.enabled !== false ? 'active' : ''}`);
+    const head = element('div', 'agent-card-head');
+    head.append(element('span', 'agent-name', agent.name || agent.id), element('span', `agent-kind ${agent.kind === 'dsh' ? 'dsh' : ''}`, agentKindNames[agent.kind] || agent.kind || 'Agent'));
+    node.append(head);
+    node.append(element('div', 'agent-meta', agent.description || '未填写说明'));
+    const settings = [agent.workerId ? `槽位 ${agent.workerId}` : '自动分配', agent.model || '默认模型', agent.enabled === false ? '已停用' : '已启用'];
+    node.append(element('div', 'agent-meta', settings.join(' · ')));
+    const actions = element('div', 'agent-actions');
+    const toggle = button(selectedAgentIds.has(agent.id) ? '取消并行派发' : '加入并行派发', 'toggle-agent', agent.id, 'ghost small'); toggle.disabled = agent.enabled === false;
+    actions.append(toggle, button('编辑', 'edit-agent', agent.id, 'ghost small'));
+    if (!['codex-main', 'dsh-host'].includes(agent.id)) actions.append(button('删除', 'delete-agent', agent.id, 'ghost small'));
+    node.append(actions); return node;
+  });
+  $('agents').replaceChildren(...(nodes.length ? nodes : [element('div', 'empty', '暂无 Agent 配置。点击“新增 Agent”开始。')]));
+  renderDispatchResults();
+}
+function ensureAgentSelection() {
+  if (agentSelectionInitialized || !Array.isArray(state.agents) || !state.agents.length) return;
+  let saved;
+  try { saved = JSON.parse(storage.get(draftKey))?.agentIds; } catch {}
+  const enabledIds = state.agents.filter(agent => agent.enabled !== false).map(agent => agent.id);
+  const initial = Array.isArray(saved) ? saved : ['codex-main', 'dsh-host'].filter(id => enabledIds.includes(id));
+  selectedAgentIds = new Set(initial.filter(id => enabledIds.includes(id)));
+  if (!Array.isArray(saved) && selectedAgentIds.size === 0) selectedAgentIds = new Set(enabledIds);
+  agentSelectionInitialized = true;
+}
+function renderDispatchResults() {
+  const box = $('dispatch-results');
+  box.hidden = dispatchResults.length === 0;
+  box.replaceChildren(...dispatchResults.map(result => {
+    const row = element('div', `dispatch-result ${result.ok ? 'ok' : 'bad'}`);
+    row.append(element('span', 'dispatch-agent', result.name), element('span', 'dispatch-outcome', result.ok ? `已提交 · ${result.task.id}` : result.error));
+    if (!result.ok && dispatchRetries.has(result.agentId)) row.append(button('重试此 Agent', 'retry-agent', result.agentId, 'ghost small'));
+    return row;
+  }));
+}
+function resetAgentForm() {
+  $('agent-form').reset?.(); $('agent-name').value = ''; $('agent-channel').value = 'codex'; $('agent-worker').value = '';
+  $('agent-model').value = ''; $('agent-description').value = ''; $('agent-enabled').checked = true; $('agent-form-title').textContent = '新增 Agent'; $('agent-form').dataset.id = '';
+  $('agent-form-status').textContent = '';
+  syncAgentModel();
+}
+function syncAgentModel() {
+  const dsh = $('agent-channel').value === 'dsh';
+  $('agent-model').disabled = dsh;
+  $('agent-model').placeholder = dsh ? '使用 DSH headless profile 配置' : '沿用 Codex 配置';
+}
+function openAgentForm(agent = null) {
+  $('agent-form').hidden = false; $('agent-form').dataset.id = agent?.id || '';
+  $('agent-form-title').textContent = agent ? '编辑 Agent' : '新增 Agent';
+  $('agent-name').value = agent?.name || ''; $('agent-channel').value = agent?.kind || 'codex'; $('agent-worker').value = agent?.workerId || '';
+  $('agent-model').value = agent?.model || ''; $('agent-description').value = agent?.description || ''; $('agent-enabled').checked = agent?.enabled !== false;
+  $('agent-name').focus?.();
+  syncAgentModel();
+}
+async function loadAgents() {
+  try { const value = await api('/agents'); if (Array.isArray(value?.agents)) { state.agents = value.agents; ensureAgentSelection(); renderAgents(); } }
+  catch (error) { $('agent-summary').textContent = `Agent 配置暂不可用：${error.message}`; }
+}
+async function saveAgent(event) {
+  event.preventDefault();
+  const name = $('agent-name').value.trim();
+  if (!name) { $('agent-form-status').textContent = '请输入 Agent 名称。'; return; }
+  const id = $('agent-form').dataset.id;
+  const kind = $('agent-channel').value;
+  const payload = { name, kind, workerId: $('agent-worker').value || null, model: kind === 'dsh' ? null : $('agent-model').value.trim() || null, description: $('agent-description').value.trim(), enabled: $('agent-enabled').checked };
+  $('save-agent').disabled = true; $('agent-form-status').textContent = '保存中…';
+  try {
+    const value = await api(id ? `/agents/${encodeURIComponent(id)}` : '/agents', { method: id ? 'PATCH' : 'POST', body: JSON.stringify(payload) });
+    const agent = value.agent || value;
+    state.agents = id ? state.agents.map(item => item.id === agent.id ? agent : item) : [...state.agents, agent];
+    if (!id && agent.enabled !== false) selectedAgentIds.add(agent.id);
+    renderAgents(); saveDraft(); resetAgentForm(); $('agent-form').hidden = true; notice(id ? 'Agent 已更新。' : 'Agent 已新增并加入并行派发。');
+  } catch (error) { $('agent-form-status').textContent = error.message; }
+  finally { $('save-agent').disabled = false; }
+}
+async function deleteAgent(id) {
+  const agent = agentFor(id); if (!agent) return;
+  if (!window.confirm(`删除 Agent“${agent.name || id}”？`)) return;
+  try { await api(`/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }); state.agents = state.agents.filter(item => item.id !== id); selectedAgentIds.delete(id); dispatchRetries.delete(id); renderAgents(); saveDraft(); notice('Agent 已删除。'); }
+  catch (error) { notice(error.message); }
 }
 async function hydrateOutput() {
   const tasks = visibleTasks().slice(0, 15);
@@ -134,7 +265,7 @@ function scheduleRender() {
 }
 function acceptState(value) {
   if (!Array.isArray(value?.tasks) || !Array.isArray(value?.workers)) return;
-  state = value; refreshVersion++; lastSync = date(Date.now());
+  state = { ...value, agents: Array.isArray(value.agents) ? value.agents : state.agents || [] }; refreshVersion++; lastSync = date(Date.now());
   if (connected) connection('实时已连接', 'ok', `共享服务实时同步 · 最近更新 ${lastSync}`);
   scheduleRender();
 }
@@ -166,6 +297,12 @@ function render() {
   if (workerFilter && !workerIds.includes(workerFilter)) workerIds.push(workerFilter);
   syncOptions($('worker'), '自动分配', workerIds);
   syncOptions($('worker-filter'), '全部 worker', workerIds);
+  syncOptions($('agent-worker'), '自动分配', workerIds);
+  const projects = [...new Set(state.tasks.map(task => task.cwd).filter(Boolean))].slice(-12).reverse();
+  const projectSelect = $('project-quickpick');
+  const previousProject = projectSelect.value;
+  projectSelect.replaceChildren(new Option('选择最近使用的项目', ''), ...projects.map(project => new Option(project, project)));
+  projectSelect.value = projects.includes(previousProject) ? previousProject : '';
   $('worker-filter').value = workerFilter;
   $('open-worker').disabled = !workerFilter;
   $('view-title').textContent = selectedTaskId ? '独立任务视图' : workerFilter ? `${workerFilter} 的任务` : '实时队列';
@@ -180,6 +317,7 @@ function render() {
     node.append(actions); return node;
   });
   $('workers').replaceChildren(...workers);
+  renderMetrics(); renderAgents();
   $('tasks').replaceChildren(...(tasks.length ? tasks.map(taskCard) : [element('div', 'empty', selectedTaskId ? '此任务尚未同步或已不存在。可刷新重试或查看全部任务。' : '没有符合条件的任务。可从左侧提交任务。')]));
   renderDetail();
 }
@@ -191,6 +329,7 @@ function taskCard(task) {
   const status = element('span', 'status', statusNames[task.status] || task.status);
   if (Object.hasOwn(statusNames, task.status)) status.classList.add(task.status);
   head.append(title, status); node.append(head);
+  node.append(element('div', 'task-agent', `${task.agentName || agentFor(task.agentId)?.name || agentKindNames[task.runnerKind || 'codex']} · ${agentKindNames[task.runnerKind || agentFor(task.agentId)?.kind || 'codex']} 后端`));
   node.append(element('div', 'task-meta', `${task.workerId || '—'} · ${task.isolation === 'shared' ? '共享目录' : '独立 worktree'} · ${date(task.createdAt)}`));
   const threadId = taskField(task, 'threadId') || task.result?.threadId;
   node.append(element('div', 'task-meta', `会话 ${threadId || '待建立'} · 轮次 ${turns(task)} / ${turnLimit()} · ${continuationLabel(task)}`));
@@ -276,6 +415,26 @@ async function onAction(event) {
   if (action === 'filter-worker') return selectWorker(id);
   if (action === 'open-task') return openView(id, '');
   if (action === 'open-worker') return openView('', id);
+  if (action === 'toggle-agent') {
+    if (selectedAgentIds.has(id)) selectedAgentIds.delete(id); else selectedAgentIds.add(id);
+    saveDraft(); renderAgents(); return;
+  }
+  if (action === 'retry-agent') {
+    const retry = dispatchRetries.get(id); if (!retry) return;
+    dispatchRetries.delete(id); await dispatchOne(id, retry.payload, retry.name); return;
+  }
+  if (action === 'compose-agent') {
+    const agent = agentFor(id); if (!agent) return;
+    $('title').value = `［${agent.name || agent.id}］`;
+    $('worker').value = agent.workerId || '';
+    $('model').value = agent.model || '';
+    $('task-form').scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    $('prompt').focus?.();
+    notice(`已选择 ${agent.name || agent.id} 的调度默认值；填写具体任务指令后提交。`);
+    return;
+  }
+  if (action === 'edit-agent') return openAgentForm(agentFor(id));
+  if (action === 'delete-agent') return deleteAgent(id);
   if (action === 'copy') {
     try { await navigator.clipboard.writeText(id); notice('任务 ID 已复制。'); }
     catch { notice(`无法访问剪贴板，请从任务详情复制 ID：${id}`); }
@@ -292,12 +451,13 @@ async function onAction(event) {
   finally { pendingActions.delete(key); scheduleRender(); }
 }
 function saveDraft() {
-  storage.set(draftKey, JSON.stringify({ title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, shared: $('shared').checked }));
+  storage.set(draftKey, JSON.stringify({ title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, agentIds: [...selectedAgentIds], shared: $('shared').checked }));
 }
 function restoreDraft() {
   try {
     const draft = JSON.parse(storage.get(draftKey)) || {};
     for (const id of ['title', 'cwd', 'prompt', 'model']) $(id).value = draft[id] || '';
+    if (Array.isArray(draft.agentIds)) selectedAgentIds = new Set(draft.agentIds);
     $('shared').checked = Boolean(draft.shared);
     const worker = draft.worker || workerFilter;
     if (worker) { $('worker').append(new Option(worker, worker)); $('worker').value = worker; }
@@ -371,24 +531,57 @@ async function connectEvents() {
     reconnectTimer = setTimeout(connectEvents, delay);
   } finally { clearTimeout(watchdog); }
 }
+$('project-quickpick').onchange = () => {
+  if ($('project-quickpick').value) $('cwd').value = $('project-quickpick').value;
+  saveDraft();
+};
+async function dispatchOne(agentId, basePayload, name) {
+  const key = `dispatch:${agentId}`;
+  if (pendingActions.has(key)) return { ok: false, error: '正在提交' };
+  pendingActions.add(key);
+  const payload = { ...basePayload, agentId, title: (basePayload.title ? `${basePayload.title} · ${name}` : name).slice(0, 100) };
+  dispatchResults = dispatchResults.filter(result => result.agentId !== agentId);
+  try {
+    const result = await api('/tasks', { method: 'POST', body: JSON.stringify(payload) });
+    const task = result.task || result;
+    if (!task?.id) throw new Error('服务未返回任务标识');
+    state.tasks = [...state.tasks.filter(item => item.id !== task.id), task];
+    dispatchResults.push({ ok: true, agentId, name, task });
+    dispatchRetries.delete(agentId);
+    return { ok: true, task };
+  } catch (error) {
+    const confirmedRejection = error.status && error.status < 500;
+    dispatchResults.push({ ok: false, agentId, name, error: confirmedRejection ? error.message : `${error.message}；提交结果未确认，请先查看队列，避免重复提交` });
+    if (confirmedRejection) dispatchRetries.set(agentId, { payload: basePayload, name });
+    return { ok: false, error: error.message };
+  } finally { pendingActions.delete(key); renderDispatchResults(); }
+}
 $('task-form').addEventListener('input', saveDraft);
 $('task-form').addEventListener('change', saveDraft);
+$('agent-picker').addEventListener('change', event => {
+  const input = event.target;
+  if (!input?.value) return;
+  if (input.checked) selectedAgentIds.add(input.value); else selectedAgentIds.delete(input.value);
+  saveDraft(); renderAgents();
+});
 $('followup-prompt').addEventListener('input', saveFollowup);
 $('fresh-session').addEventListener('change', saveFollowup);
 $('task-form').onsubmit = async event => {
   event.preventDefault(); if (submitting) return;
   submitting = true; $('submit-task').disabled = true; $('form-status').textContent = '提交中…';
   const payload = { title: $('title').value.trim() || undefined, cwd: $('cwd').value.trim(), prompt: $('prompt').value.trim(), workerId: $('worker').value || undefined, model: $('model').value.trim() || undefined, isolation: $('shared').checked ? 'shared' : 'worktree' };
+  const agents = [...selectedAgentIds].map(agentFor).filter(agent => agent && agent.enabled !== false);
   if (!payload.prompt) { submitting = false; $('submit-task').disabled = false; $('form-status').textContent = '请输入任务指令。'; return; }
+  if (!agents.length) { submitting = false; $('submit-task').disabled = false; $('form-status').textContent = '至少选择一个已启用 Agent。'; return; }
   const originalTitle = $('title').value; const originalPrompt = $('prompt').value;
   try {
-    const result = await api('/tasks', { method: 'POST', body: JSON.stringify(payload) });
-    const task = result.task || result;
-    if (!task?.id) throw new Error('服务未返回任务标识');
-    if ($('title').value === originalTitle) $('title').value = '';
-    if ($('prompt').value === originalPrompt) $('prompt').value = '';
-    saveDraft(); $('form-status').textContent = '已加入队列，可在详情中 follow-up 接续。';
-    if (task?.id) { state.tasks = [...state.tasks.filter(item => item.id !== task.id), task]; selectTask(task.id); }
+    dispatchResults = [];
+    const settled = await Promise.allSettled(agents.map(agent => dispatchOne(agent.id, payload, agent.name || agent.id)));
+    const results = settled.map(result => result.status === 'fulfilled' ? result.value : ({ ok: false, error: result.reason?.message || '提交失败' }));
+    const ok = results.filter(result => result.ok).length;
+    if (ok === agents.length && $('title').value === originalTitle) $('title').value = '';
+    if (ok === agents.length && $('prompt').value === originalPrompt) $('prompt').value = '';
+    saveDraft(); renderAgents(); $('form-status').textContent = `${ok} / ${agents.length} 个 Agent 已提交；下方显示逐项结果。`;
     await refresh();
   } catch (error) { $('form-status').textContent = submissionError(error); }
   finally { submitting = false; $('submit-task').disabled = false; }
@@ -419,6 +612,10 @@ $('continue-form').onsubmit = async event => {
   finally { continuing = false; $('submit-continue').disabled = false; }
 };
 document.addEventListener('click', onAction);
+$('add-agent').onclick = () => openAgentForm();
+$('cancel-agent').onclick = () => { resetAgentForm(); $('agent-form').hidden = true; };
+$('agent-form').onsubmit = saveAgent;
+$('agent-channel').onchange = syncAgentModel;
 $('worker-filter').onchange = () => selectWorker($('worker-filter').value);
 $('open-worker').onclick = () => openView('', workerFilter);
 $('show-all').onclick = () => selectWorker('');
@@ -441,7 +638,11 @@ async function refreshHealth() {
     $('codex-health').textContent = health.codexAvailable ? `Codex ${health.codexVersion || '可用'} · ${authConfigured ? '认证已配置' : '认证未配置'}` : 'Codex CLI 未就绪';
     $('codex-health').className = `pill ${health.codexAvailable && authConfigured ? 'ok' : 'bad'}`;
     $('codex-health').title = '认证配置检测，不代表请求已验证成功';
+    $('dsh-health').textContent = health.dshAvailable ? `DSH ${health.dshVersion || '可用'}` : 'DSH CLI 未就绪';
+    $('dsh-health').className = `pill ${health.dshAvailable ? 'ok' : 'bad'}`;
+    $('dsh-health').title = 'CLI 检测；DSH 使用 headless profile 的模型和账户配置';
   } catch { $('codex-health').textContent = 'Codex 状态未知'; $('codex-health').className = 'pill'; }
+  if (!$('dsh-health').textContent.startsWith('DSH ')) { $('dsh-health').textContent = 'DSH 状态未知'; $('dsh-health').className = 'pill'; }
 }
 restoreDraft();
-refresh(); refreshHealth(); connectEvents();
+refresh(); refreshHealth(); loadAgents(); connectEvents();

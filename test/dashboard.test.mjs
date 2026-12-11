@@ -55,11 +55,15 @@ async function waitFor(predicate) {
 
 function makeBackend(tasks = []) {
   return {
-    state: { tasks, workers: [{ id: 'worker-1', status: 'idle', taskId: null }], settings: { maxConversationTurns: 90 } },
+    state: { tasks, workers: [{ id: 'worker-1', status: 'idle', taskId: null }], settings: { maxConversationTurns: 90 }, agents: [
+      { id: 'codex-main', name: 'Codex', kind: 'codex', description: 'Codex CLI worker', model: null, workerId: null, enabled: true },
+      { id: 'dsh-host', name: 'DSH', kind: 'dsh', description: 'DSH host integration', model: null, workerId: null, enabled: true },
+    ] },
     controllers: [],
     requests: [],
     nextTask: null,
     continueGate: null,
+    agentFailures: new Set(),
   };
 }
 
@@ -103,6 +107,7 @@ function bootDashboard(backend, { search = '', hash = '#token=test-token', stora
       return { ok: true, status: 200, body: stream };
     }
     if (path === '/api/state') return response(structuredClone(backend.state));
+    if (path === '/api/agents') return response({ agents: structuredClone(backend.state.agents) });
     if (path === '/api/health') return response({ codexAvailable: true, codexVersion: 'test', authConfigured: true });
     if (/\/events\?/.test(path)) return response([]);
     if (path.endsWith('/continue') && backend.continueGate) return backend.continueGate;
@@ -111,7 +116,12 @@ function bootDashboard(backend, { search = '', hash = '#token=test-token', stora
       return response({ task: backend.nextTask });
     }
     if (path.endsWith('/cancel') || path.endsWith('/retry')) return response({});
-    if (path === '/api/tasks') return response({ id: 'submitted-task', status: 'queued' });
+    if (path === '/api/tasks') {
+      const payload = JSON.parse(options.body || '{}');
+      if (backend.agentFailures.has(payload.agentId)) return response({ error: `Agent ${payload.agentId} failed` }, false);
+      const task = { id: `submitted-${payload.agentId}`, status: 'queued', agentId: payload.agentId, prompt: payload.prompt, title: payload.title };
+      return response(task);
+    }
     throw new Error(`unexpected dashboard request: ${path}`);
   };
   const context = {
@@ -270,4 +280,21 @@ test('continuation preserves edits made while the request is pending and sends t
   assert.deepEqual(JSON.parse(request.options.body), { prompt: 'continue current thread', freshSession: true });
   assert.deepEqual(JSON.parse(app.storageData.get('araw.followup:root-task')), { prompt: 'edited while pending', freshSession: true });
   assert.equal(new URL(app.location.href).searchParams.get('task'), 'continued-task');
+});
+
+test('fans one command out to selected Codex and DSH agents and reports partial failure per agent', async t => {
+  const backend = makeBackend([]);
+  backend.agentFailures.add('dsh-host');
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('agents').textContent.includes('Codex') && app.nodes.get('agents').textContent.includes('DSH'));
+  app.nodes.get('cwd').value = 'C:\\projects\\demo';
+  app.nodes.get('prompt').value = 'run the focused tests';
+  await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
+  const taskRequests = backend.requests.filter(request => request.path === '/api/tasks');
+  assert.equal(taskRequests.length, 2);
+  assert.deepEqual(taskRequests.map(request => JSON.parse(request.options.body).agentId).sort(), ['codex-main', 'dsh-host']);
+  assert.match(app.nodes.get('dispatch-results').textContent, /Codex/);
+  assert.match(app.nodes.get('dispatch-results').textContent, /Agent dsh-host failed/);
+  assert.match(app.nodes.get('form-status').textContent, /1 \/ 2/);
 });

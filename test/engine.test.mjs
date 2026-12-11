@@ -37,7 +37,7 @@ test('runs tasks with worker affinity and concurrency limit', async () => {
   const cwd2 = await temp(); const cwd3 = await temp();
   let running = 0; let peak = 0;
   const engine = new TaskEngine({ dataDir: data, maxConcurrency: 2, runner: async () => {
-    running++; peak = Math.max(peak, running); await new Promise(resolve => setTimeout(resolve, 40)); running--; return { result: 'x' };
+    running++; peak = Math.max(peak, running); await new Promise(resolve => setTimeout(resolve, 120)); running--; return { result: 'x' };
   }});
   await engine.init();
   const tasks = await Promise.all([
@@ -173,6 +173,16 @@ test('task input limits match the DSH tool contract', async t => {
   const task = await engine.createTask({ prompt: 'ok', cwd, isolation: 'shared' });
   await waitFor(() => engine.getTask(task.id).status === 'succeeded');
   await assert.rejects(engine.continueTask(task.id, { prompt: 'x'.repeat(20001) }), /prompt must be at most 20000/);
+});
+
+test('stores the selected Agent runner metadata and passes it to the runner', async t => {
+  const data = await temp(); const cwd = await temp(); const calls = [];
+  const engine = new TaskEngine({ dataDir: data, runner: async input => { calls.push(input); return { result: { threadId: 'agent-session', lastMessage: 'done' } }; } });
+  await engine.init(); t.after(async () => { await engine.close(); await rm(data, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true }); });
+  const task = await engine.createTask({ prompt: 'run DSH', cwd, isolation: 'shared', agentId: 'dsh-host', agentName: 'DSH', runnerKind: 'dsh' });
+  await waitFor(() => engine.getTask(task.id).status === 'succeeded');
+  assert.equal(calls[0].task.runnerKind, 'dsh'); assert.equal(calls[0].task.agentId, 'dsh-host');
+  assert.equal(engine.getTask(task.id).agentName, 'DSH'); assert.equal(engine.getTask(task.id).runnerKind, 'dsh');
 });
 
 test('cancelling a queued task does not abort an active task on its worker', async t => {

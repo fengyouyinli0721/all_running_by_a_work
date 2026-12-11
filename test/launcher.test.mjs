@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { launch } from '../scripts/launch.mjs';
+import { startBridge } from '../src/server.mjs';
+
+const temp = () => mkdtemp(join(tmpdir(), 'araw-launch-'));
+const unusedSpawn = () => { throw new Error('Must reuse the existing service'); };
+
+test('launcher reuses the current authenticated service and opens through its data directory', async t => {
+  const dataDir = await temp();
+  const bridge = await startBridge({ dataDir, port: 0, runner: async () => ({ result: 'fixture' }) });
+  t.after(async () => { await bridge.close(); await rm(dataDir, { recursive: true, force: true }); });
+  let opened;
+  const result = await launch({ dataDir }, { spawnProcess: unusedSpawn, openDashboard: async value => { opened = value; } });
+  assert.equal(result.started, false);
+  assert.equal(result.url, bridge.info.url);
+  assert.equal(opened, dataDir);
+  assert.ok(!JSON.stringify(result).includes(bridge.info.token));
+});
+
+test('launcher bootstraps a hidden detached service, writes logs and waits for readiness', async t => {
+  const dataDir = await temp();
+  let bridge;
+  t.after(async () => { await bridge?.close(); await rm(dataDir, { recursive: true, force: true }); });
+  let invocation, opened = false, unreferenced = false;
+  const result = await launch({ dataDir, port: 0, workers: 2, noOpen: true }, {
+    spawnProcess(file, args, options) {
+      invocation = { file, args, options };
+      const child = Object.assign(new EventEmitter(), { pid: 1234, unref() { unreferenced = true; } });
+      queueMicrotask(async () => {
+        child.emit('spawn');
+        bridge = await startBridge({ dataDir, port: 0, maxConcurrency: 2, runner: async () => ({ result: 'fixture' }) });
+      });
+      return child;
+    },
+    openDashboard: async () => { opened = true; },
+  });
+  assert.equal(result.started, true);
+  assert.equal(result.url, bridge.info.url);
+  assert.equal(opened, false);
+  assert.equal(unreferenced, true);
+  assert.equal(invocation.file, process.execPath);
+  assert.deepEqual(invocation.args.slice(1), ['start', '--data-dir', dataDir, '--port', '0', '--workers', '2']);
+  assert.equal(invocation.options.detached, true);
+  assert.equal(invocation.options.windowsHide, true);
+  assert.equal(invocation.options.shell, false);
+  assert.equal(invocation.options.stdio[0], 'ignore');
+  assert.equal(typeof invocation.options.stdio[1], 'number');
+  assert.equal(typeof invocation.options.stdio[2], 'number');
+  assert.equal(await readFile(result.logs.stdout, 'utf8'), '');
+  assert.equal(await readFile(result.logs.stderr, 'utf8'), '');
+});
+
+test('launcher rejects a live older service and invalid discovery without starting another', async t => {
+  const dataDir = await temp();
+  const token = 'a'.repeat(64);
+  const server = createServer((req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${token}`);
+    res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"error":"Not found"}');
+  });
+  await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  t.after(async () => { await new Promise(resolveClose => { server.close(resolveClose); server.closeAllConnections(); }); await rm(dataDir, { recursive: true, force: true }); });
+  await writeFile(join(dataDir, 'bridge.json'), JSON.stringify({ url: `http://127.0.0.1:${server.address().port}`, token }));
+  await assert.rejects(launch({ dataDir, noOpen: true }, { spawnProcess: unusedSpawn }), /已有旧版服务.*Ctrl\+C/);
+  await writeFile(join(dataDir, 'bridge.json'), JSON.stringify({ url: 'https://example.invalid/', token }));
+  await assert.rejects(launch({ dataDir, noOpen: true }, { spawnProcess: unusedSpawn, fetch: () => { throw new Error('Must reject before network'); } }), /bridge.json 无效/);
+});
+
+test('launcher bounds readiness wait and reports the local log path without leaking tokens', async t => {
+  const dataDir = await temp();
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let clock = 0;
+  const spawnProcess = () => {
+    const child = Object.assign(new EventEmitter(), { unref() {} });
+    queueMicrotask(() => child.emit('spawn'));
+    return child;
+  };
+  await assert.rejects(launch({ dataDir, noOpen: true }, { spawnProcess, now: () => clock, sleep: async delay => { clock += delay; } }), error => {
+    assert.match(error.message, /20 秒内未检测到服务就绪/);
+    assert.match(error.message, /bridge.stderr.log/);
+    return true;
+  });
+  assert.equal(clock, 20000);
+});

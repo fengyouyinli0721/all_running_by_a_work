@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -66,4 +67,70 @@ test('stores a high-entropy access token in the connection file', async () => {
     assert.match(saved.token, /^[a-f0-9]{64}$/);
     assert.equal(saved.url, instance.info.url);
   } finally { await instance.close(); await rm(dataDir, { recursive: true, force: true }); }
+});
+
+test('persists a strict Codex/DSH agent registry and exposes it in state', async () => {
+  const dataDir = await temp();
+  const instance = await startBridge({ dataDir, port: 0, runner: async () => ({}) });
+  const auth = { Authorization: `Bearer ${instance.info.token}` };
+  const request = (path, options = {}) => fetch(`${instance.info.url}${path}`, { ...options, headers: { ...auth, ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(options.headers || {}) } });
+  try {
+    const defaults = await request('/api/agents').then(response => response.json());
+    assert.deepEqual(defaults.agents.map(agent => agent.kind), ['codex', 'dsh']);
+    assert.equal((await request('/api/state').then(response => response.json())).agents.length, 2);
+
+    const created = await request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'codex-review', name: 'Review Codex', kind: 'codex', description: 'review metadata', enabled: true }) }).then(response => response.json());
+    assert.equal(created.id, 'codex-review');
+    assert.equal((await request('/api/agents/codex-review', { method: 'PATCH', body: JSON.stringify({ enabled: false }) })).status, 200);
+    const disabledTask = await request('/api/tasks', { method: 'POST', body: JSON.stringify({ cwd: dataDir, prompt: 'do not dispatch', isolation: 'shared', agentId: 'codex-review' }) });
+    assert.equal(disabledTask.status, 409);
+    assert.equal((await request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'bad', name: 'bad', kind: 'other' }) })).status, 400);
+    assert.equal((await request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'codex-review', name: 'duplicate', kind: 'codex' }) })).status, 409);
+    assert.equal((await request('/api/agents/codex-review', { method: 'DELETE' })).status, 200);
+    const add = () => request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'custom', name: 'Custom', kind: 'dsh' }) });
+    const duplicates = await Promise.all([add(), add()]);
+    assert.deepEqual(duplicates.map(response => response.status).sort(), [201, 409]);
+    assert.equal((await request('/api/agents/custom', { method: 'PATCH', body: JSON.stringify({ id: 'renamed' }) })).status, 400);
+    assert.equal((await request('/api/agents/custom', { method: 'PATCH', body: JSON.stringify({ unexpected: true }) })).status, 400);
+  } finally {
+    await instance.close();
+  }
+
+  const restarted = await startBridge({ dataDir, port: 0, runner: async () => ({}) });
+  try {
+    const agents = await fetch(`${restarted.info.url}/api/agents`, { headers: { Authorization: `Bearer ${restarted.info.token}` } }).then(response => response.json());
+    assert.deepEqual(agents.agents.map(agent => agent.id), ['codex-main', 'dsh-host', 'custom']);
+  } finally {
+    await restarted.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('task creation resolves enabled agent metadata and rejects unavailable worker defaults', async () => {
+  const dataDir = await temp();
+  const cwd = await temp();
+  const engine = Object.assign(new EventEmitter(), {
+    maxConcurrency: 1,
+    maxConversationTurns: 90,
+    init: async () => {},
+    close: async () => {},
+    snapshot: () => ({ tasks: [], workers: [{ id: 'worker-1', status: 'idle' }], settings: {} }),
+    getTask: () => null,
+    createTask: async input => ({ id: 'captured', ...input }),
+  });
+  const instance = await startBridge({ dataDir, port: 0, engine });
+  const request = (body) => fetch(`${instance.info.url}/api/tasks`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    const selected = await request({ cwd, prompt: 'route through codex', agentId: 'codex-main' }).then(response => response.json());
+    assert.equal(selected.runnerKind, 'codex');
+    assert.equal(selected.agentId, 'codex-main');
+    assert.equal(selected.agentName, 'Codex');
+    const invalid = await request({ cwd, prompt: 'route nowhere', agentId: 'missing' });
+    assert.equal(invalid.status, 400);
+    assert.match((await invalid.json()).error, /Unknown agentId/);
+  } finally {
+    await instance.close();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

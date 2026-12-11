@@ -10,7 +10,7 @@ function usage() {
   console.log(`All running by a work
 
 Commands:
-  araw start [--port N] [--workers N] [--turn-limit N] [--codex PATH] [--data-dir PATH]
+  araw start [--port N] [--workers N] [--turn-limit N] [--codex PATH] [--dsh PATH] [--data-dir PATH]
   araw open [--windows N] [--worker ID] [--task ID] [--data-dir PATH]
   araw doctor [--data-dir PATH]
   araw submit --cwd PATH --prompt TEXT [--title TEXT] [--worker ID] [--shared]
@@ -70,7 +70,7 @@ export async function main(argv = process.argv.slice(2)) {
   const command = a._[0];
   if (!command || command === 'help' || a.help) return usage();
   if (command === 'start') {
-    const instance = await startBridge({ dataDir, port: a.port === undefined ? 43120 : Number(a.port), maxConcurrency: a.workers === undefined ? 3 : positiveInteger(a.workers, 'workers'), maxConversationTurns: a['turn-limit'] === undefined ? 90 : positiveInteger(a['turn-limit'], 'turn-limit', 100), codexCommand: a.codex || process.env.CODEX_CLI_PATH });
+    const instance = await startBridge({ dataDir, port: a.port === undefined ? 43120 : Number(a.port), maxConcurrency: a.workers === undefined ? 3 : positiveInteger(a.workers, 'workers'), maxConversationTurns: a['turn-limit'] === undefined ? 90 : positiveInteger(a['turn-limit'], 'turn-limit', 100), codexCommand: a.codex || process.env.CODEX_CLI_PATH, dshCommand: a.dsh || process.env.DSH_CLI_PATH });
     console.log(`Bridge listening at ${instance.info.url}`);
     console.log(`Dashboard: ${instance.info.url}/#token=${instance.info.token}`);
     console.log('Press Ctrl+C to stop. Open another terminal and run: node src/cli.mjs open --windows 3');

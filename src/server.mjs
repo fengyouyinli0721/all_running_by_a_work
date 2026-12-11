@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, writeFile, open, unlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, open, unlink, rename } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TaskEngine } from './engine.mjs';
@@ -18,6 +18,45 @@ function json(res, status, value) {
   res.end(JSON.stringify(value));
 }
 function fail(statusCode, message) { return Object.assign(new Error(message), { statusCode }); }
+const AGENT_KINDS = new Set(['codex', 'dsh']);
+const AGENT_FIELDS = new Set(['id', 'name', 'kind', 'description', 'model', 'workerId', 'enabled']);
+const DEFAULT_AGENTS = Object.freeze([
+  { id: 'codex-main', name: 'Codex', kind: 'codex', description: 'Codex CLI worker', model: null, workerId: null, enabled: true },
+  { id: 'dsh-host', name: 'DSH', kind: 'dsh', description: 'DSH headless Agent', model: null, workerId: null, enabled: true },
+]);
+function cloneJson(value) { return JSON.parse(JSON.stringify(value)); }
+function validateAgent(input, { partial = false, workerIds = [] } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, 'Agent must be a JSON object');
+  for (const key of Object.keys(input)) if (!AGENT_FIELDS.has(key)) throw fail(400, `Unknown agent field: ${key}`);
+  if (partial && Object.keys(input).length === 0) throw fail(400, 'Agent patch must include at least one field');
+  const required = partial ? [] : ['name', 'kind'];
+  for (const key of required) if (input[key] === undefined) throw fail(400, `${key} is required`);
+  if (input.id !== undefined && (typeof input.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(input.id))) throw fail(400, 'id must contain 1-64 letters, numbers, _ or -');
+  if (input.name !== undefined && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 100)) throw fail(400, 'name must be a nonempty string of at most 100 characters');
+  if (input.kind !== undefined && (typeof input.kind !== 'string' || !AGENT_KINDS.has(input.kind))) throw fail(400, 'kind must be codex or dsh');
+  if (input.description !== undefined && (typeof input.description !== 'string' || input.description.length > 500)) throw fail(400, 'description must be a string of at most 500 characters');
+  if (input.model !== undefined && input.model !== null && (typeof input.model !== 'string' || input.model.length > 100)) throw fail(400, 'model must be null or a string of at most 100 characters');
+  if (input.workerId !== undefined && input.workerId !== null && (typeof input.workerId !== 'string' || !workerIds.includes(input.workerId))) throw fail(400, `workerId must be null or one of ${workerIds.join(', ')}`);
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw fail(400, 'enabled must be boolean');
+  return cloneJson(input);
+}
+async function loadAgents(dataDir, workerIds = []) {
+  try {
+    const parsed = JSON.parse(await readFile(resolve(dataDir, 'agents.json'), 'utf8'));
+    if (!Array.isArray(parsed)) throw new Error('agents.json must contain an array');
+    const seen = new Set();
+    return parsed.map(agent => {
+      const value = validateAgent(agent, { workerIds });
+      if (!value.id || seen.has(value.id)) throw new Error('agents.json contains a missing or duplicate agent id');
+      seen.add(value.id);
+      return { id: value.id, name: value.name.trim(), kind: value.kind, description: value.description || '', model: value.model ?? null, workerId: value.workerId ?? null, enabled: value.enabled ?? true };
+    });
+  } catch (error) {
+    if (error.code === 'ENOENT') return cloneJson(DEFAULT_AGENTS);
+    if (error.statusCode) throw error;
+    throw new Error(`Invalid agents.json: ${error.message}`);
+  }
+}
 async function body(req) {
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) throw fail(415, 'Use application/json');
   const chunks = []; let size = 0;
@@ -88,19 +127,44 @@ export async function startBridge(options = {}) {
   const port = options.port ?? 43120;
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const engine = options.engine || new TaskEngine({ dataDir, maxConcurrency: options.maxConcurrency ?? 3, maxConversationTurns: options.maxConversationTurns ?? 90, codexCommand: options.codexCommand, runner: options.runner });
+  const engine = options.engine || new TaskEngine({ dataDir, maxConcurrency: options.maxConcurrency ?? 3, maxConversationTurns: options.maxConversationTurns ?? 90, codexCommand: options.codexCommand, dshCommand: options.dshCommand, runner: options.runner });
   const unlock = await lockDirectory(dataDir);
   const peers = new Set();
   let server, heartbeat, info;
   let closed = false;
+  let agents = [];
+  let agentsMutationChain = Promise.resolve();
   const token = randomBytes(32).toString('hex');
+  const workerIds = Array.from({ length: engine.maxConcurrency || options.maxConcurrency || 3 }, (_, index) => `worker-${index + 1}`);
+  const snapshot = () => ({ ...engine.snapshot(), agents: cloneJson(agents) });
+  const mutateAgents = change => {
+    const operation = agentsMutationChain.catch(() => {}).then(async () => {
+      const next = cloneJson(agents);
+      const result = change(next);
+      const target = resolve(dataDir, 'agents.json');
+      const temp = `${target}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+      try {
+        await writeFile(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
+        await rename(temp, target);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
+      agents = next;
+      for (const peer of peers) send(peer, 'state', snapshot());
+      return result;
+    });
+    agentsMutationChain = operation.catch(() => {});
+    return operation;
+  };
+  const findAgent = id => agents.find(agent => agent.id === id) || null;
   function send(peer, event, value) {
     if (peer.destroyed || peer.writableEnded) { peers.delete(peer); return; }
     // Drop slow clients rather than buffer unbounded snapshots. Reconnect receives current state.
     if (peer.writableLength > 1024 * 1024) { peer.destroy(); peers.delete(peer); return; }
     peer.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`);
   }
-  const onChange = () => { for (const peer of peers) send(peer, 'state', engine.snapshot()); };
+  const onChange = () => { for (const peer of peers) send(peer, 'state', snapshot()); };
   const onEvent = event => { for (const peer of peers) send(peer, 'task-event', event); };
   async function close() {
     if (closed) return;
@@ -111,6 +175,7 @@ export async function startBridge(options = {}) {
     peers.clear();
     const stopped = server ? new Promise(resolveClose => { server.close(resolveClose); server.closeIdleConnections(); }) : Promise.resolve();
     await engine.close();
+    await agentsMutationChain;
     await stopped;
     if (info) {
       const discovery = resolve(dataDir, 'bridge.json');
@@ -119,6 +184,7 @@ export async function startBridge(options = {}) {
     await unlock();
   }
   try {
+    agents = await loadAgents(dataDir, workerIds);
     await engine.init();
     server = createServer(async (req, res) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -141,36 +207,78 @@ export async function startBridge(options = {}) {
         const eventSourceAuthorized = req.method === 'GET' && url.pathname === '/api/events'
           && sameToken(url.searchParams.get('token'), token);
         if (!bearerAuthorized && !eventSourceAuthorized) throw fail(401, 'Open the dashboard through araw open, or supply a bearer token');
-        if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, engine.snapshot());
+        if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, snapshot());
+        if (req.method === 'GET' && url.pathname === '/api/agents') return json(res, 200, { agents: cloneJson(agents) });
         if (req.method === 'GET' && url.pathname === '/api/status') {
-          const snapshot = engine.snapshot();
-          const fields = ['id', 'cwd', 'executionCwd', 'workerId', 'status', 'isolation', 'threadId', 'conversationTurns', 'rootTaskId', 'previousTaskId', 'createdAt', 'finishedAt'];
-          const tasks = snapshot.tasks.slice(-100).reverse().map(task => ({ ...Object.fromEntries(fields.filter(key => task[key] !== undefined).map(key => [key, task[key]])), title: String(task.title || '').slice(0, 120) }));
+          const state = snapshot();
+          const fields = ['id', 'cwd', 'executionCwd', 'workerId', 'agentId', 'agentName', 'runnerKind', 'status', 'isolation', 'threadId', 'conversationTurns', 'rootTaskId', 'previousTaskId', 'createdAt', 'finishedAt'];
+          const tasks = state.tasks.slice(-100).reverse().map(task => ({ ...Object.fromEntries(fields.filter(key => task[key] !== undefined).map(key => [key, task[key]])), title: String(task.title || '').slice(0, 120) }));
           const counts = {};
-          for (const task of snapshot.tasks) counts[task.status] = (counts[task.status] || 0) + 1;
-          return json(res, 200, { tasks, totalTasks: snapshot.tasks.length, counts, hasMore: snapshot.tasks.length > tasks.length, workers: snapshot.workers, settings: snapshot.settings });
+          for (const task of state.tasks) counts[task.status] = (counts[task.status] || 0) + 1;
+          return json(res, 200, { tasks, totalTasks: state.tasks.length, counts, hasMore: state.tasks.length > tasks.length, workers: state.workers, settings: state.settings, agents: state.agents });
         }
         if (req.method === 'GET' && url.pathname === '/api/health') {
           const health = engine.getHealth ? await engine.getHealth() : {};
-          return json(res, 200, { ...health, service: 'all-running-by-a-work', version: '0.2.0', pid: process.pid, dataDir, url: info.url, maxConcurrency: engine.maxConcurrency, maxConversationTurns: engine.maxConversationTurns });
+          return json(res, 200, { ...health, service: 'all-running-by-a-work', version: '0.3.0', pid: process.pid, dataDir, url: info.url, maxConcurrency: engine.maxConcurrency, maxConversationTurns: engine.maxConversationTurns });
         }
         if (req.method === 'GET' && url.pathname === '/api/events') {
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-          peers.add(res); send(res, 'state', engine.snapshot());
+          peers.add(res); send(res, 'state', snapshot());
           req.on('close', () => peers.delete(res));
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/tasks') {
           const input = await body(req);
-          const keys = ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model'];
+          const keys = ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId'];
           if (Object.keys(input).some(key => !keys.includes(key))) throw fail(400, 'Unknown task field');
-          for (const key of ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model']) {
+          for (const key of ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId']) {
             if (input[key] !== undefined && input[key] !== null && typeof input[key] !== 'string') throw fail(400, `${key} must be a string`);
           }
           for (const [key, max] of [['prompt', 20000], ['title', 100], ['model', 100]]) {
             if (typeof input[key] === 'string' && input[key].length > max) throw fail(400, `${key} must be at most ${max} characters`);
           }
+          if (input.agentId !== undefined) {
+            const agent = findAgent(input.agentId);
+            if (!agent) throw fail(400, `Unknown agentId: ${input.agentId}`);
+            if (!agent.enabled) throw fail(409, `Agent is disabled: ${input.agentId}`);
+            input.runnerKind = agent.kind;
+            input.agentName = agent.name;
+            if (input.model === undefined && agent.model !== null) input.model = agent.model;
+            if (input.workerId === undefined && agent.workerId !== null) input.workerId = agent.workerId;
+            if (agent.kind === 'dsh') input.model = null;
+            if (input.workerId !== undefined && !workerIds.includes(input.workerId)) throw fail(400, `Agent worker is not configured: ${input.workerId}`);
+          }
           try { return json(res, 201, await engine.createTask(input)); } catch (error) { throw fail(400, error.message); }
+        }
+        const agentMatch = /^\/api\/agents\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+        if (agentMatch && req.method === 'PATCH') {
+          const input = validateAgent(await body(req), { partial: true, workerIds });
+          const updated = await mutateAgents(next => {
+            const current = next.find(agent => agent.id === agentMatch[1]);
+            if (!current) throw fail(404, 'Agent not found');
+            if (Object.hasOwn(input, 'id') && input.id !== current.id) throw fail(400, 'Agent id cannot be changed');
+            Object.assign(current, input);
+            return cloneJson(current);
+          });
+          return json(res, 200, updated);
+        }
+        if (agentMatch && req.method === 'DELETE') {
+          const result = await mutateAgents(next => {
+            const index = next.findIndex(agent => agent.id === agentMatch[1]);
+            if (index < 0) throw fail(404, 'Agent not found');
+            return { deleted: true, id: next.splice(index, 1)[0].id };
+          });
+          return json(res, 200, result);
+        }
+        if (req.method === 'POST' && url.pathname === '/api/agents') {
+          const input = validateAgent(await body(req), { workerIds });
+          const id = input.id || `agent-${randomBytes(8).toString('hex')}`;
+          const agent = { id, name: input.name.trim(), kind: input.kind, description: input.description || '', model: input.model ?? null, workerId: input.workerId ?? null, enabled: input.enabled ?? true };
+          await mutateAgents(next => {
+            if (next.some(item => item.id === id)) throw fail(409, `Agent already exists: ${id}`);
+            next.push(agent);
+          });
+          return json(res, 201, cloneJson(agent));
         }
         const match = /^\/api\/tasks\/([a-zA-Z0-9_-]+)(?:\/(events|cancel|retry|continue))?$/.exec(url.pathname);
         if (!match) throw fail(404, 'Not found');

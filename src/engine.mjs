@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
+import { runDsh, resolveDshCommand } from './dsh-runner.mjs';
 
 const execFileAsync = promisify(execFile);
 const EVENT_LIMIT = 1000;
@@ -235,14 +236,17 @@ async function git(args, options = {}) {
 }
 
 export class TaskEngine extends EventEmitter {
-  constructor({ dataDir, maxConcurrency = 3, maxConversationTurns = 90, runner, codexCommand } = {}) {
+  constructor({ dataDir, maxConcurrency = 3, maxConversationTurns = 90, runner, codexCommand, dshCommand } = {}) {
     super();
     if (!dataDir) throw new Error('dataDir is required');
     this.dataDir = resolve(dataDir);
     this.maxConcurrency = validateMaxConcurrency(maxConcurrency);
     this.maxConversationTurns = validateMaxConversationTurns(maxConversationTurns);
     this.codexCommand = codexCommand;
-    this.runner = runner || ((options) => runCodex({ ...options, codexCommand: this.codexCommand }));
+    this.dshCommand = dshCommand;
+    this.runner = runner || ((options) => options.task?.runnerKind === 'dsh'
+      ? runDsh({ ...options, dshCommand: this.dshCommand })
+      : runCodex({ ...options, codexCommand: this.codexCommand }));
     if (typeof this.runner !== 'function') throw new TypeError('runner must be a function');
     this.tasks = new Map();
     this.events = new Map();
@@ -359,7 +363,7 @@ export class TaskEngine extends EventEmitter {
     return { tasks: [...this.tasks.values()].map(clone), workers, settings: { maxConcurrency: this.maxConcurrency, maxConversationTurns: this.maxConversationTurns, codexCommand: commandDescription(this.codexCommand) } };
   }
 
-  async createTask({ prompt, cwd, title, workerId, isolation = 'worktree', model } = {}) {
+  async createTask({ prompt, cwd, title, workerId, isolation = 'worktree', model, agentId = null, agentName = null, runnerKind = 'codex' } = {}) {
     this._assertOpen();
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
     if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt must be at most ${MAX_PROMPT_CHARS} characters`);
@@ -367,6 +371,8 @@ export class TaskEngine extends EventEmitter {
     if (typeof title === 'string' && title.length > MAX_TITLE_CHARS) throw new Error(`title must be at most ${MAX_TITLE_CHARS} characters`);
     if (model !== undefined && model !== null && typeof model !== 'string') throw new Error('model must be a string');
     if (typeof model === 'string' && model.length > MAX_MODEL_CHARS) throw new Error(`model must be at most ${MAX_MODEL_CHARS} characters`);
+    if (!['codex', 'dsh'].includes(runnerKind)) throw new Error('runnerKind must be codex or dsh');
+    if (runnerKind === 'dsh' && model) throw new Error('DSH uses its headless profile model; configure that model in DSH');
     if (!VALID_ISOLATION.has(isolation)) throw new Error("isolation must be 'worktree' or 'shared'");
     const canonical = await canonicalDirectory(cwd);
     this._assertOpen();
@@ -378,6 +384,7 @@ export class TaskEngine extends EventEmitter {
       executionCwd: null, isolation, workerId: assigned, model: model || null, status: 'queued',
       createdAt: now(), startedAt: null, finishedAt: null, result: null, error: null, exitCode: null,
       branch: null, baseCommit: null, threadId: null, conversationTurns: 0, previousTaskId: null, rootTaskId: null, originalPrompt: prompt,
+      agentId, agentName, runnerKind,
     };
     task.rootTaskId = task.id;
     this.tasks.set(task.id, task);
@@ -386,10 +393,10 @@ export class TaskEngine extends EventEmitter {
     return clone(task);
   }
 
-  _threadState(threadId) {
+  _threadState(threadId, runnerKind = 'codex') {
     let turns = 0; let latest = null;
     for (const task of this.tasks.values()) {
-      if (!threadId || task.threadId !== threadId) continue;
+      if (!threadId || task.threadId !== threadId || (task.runnerKind || 'codex') !== runnerKind) continue;
       turns = Math.max(turns, task.conversationTurns);
       if (TERMINAL.has(task.status) && (!latest || task.conversationTurns >= latest.conversationTurns)) latest = task;
     }
@@ -416,7 +423,7 @@ export class TaskEngine extends EventEmitter {
     if (typeof prompt === 'string' && prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt must be at most ${MAX_PROMPT_CHARS} characters`);
     if (typeof freshSession !== 'boolean') throw new Error('freshSession must be a boolean');
     const request = prompt ?? 'Continue working toward the original goal.';
-    const progress = this._threadState(previous.threadId);
+    const progress = this._threadState(previous.threadId, previous.runnerKind || 'codex');
     const resume = !freshSession && previous.threadId && progress.turns < this.maxConversationTurns;
     const originalPrompt = previous.originalPrompt || this.tasks.get(previous.rootTaskId)?.prompt || previous.prompt;
     const handoff = resume ? request : this._handoffPrompt(progress.latest || previous, request, originalPrompt);
@@ -507,7 +514,7 @@ export class TaskEngine extends EventEmitter {
       await this._prepareWorktree(task, slot.controller.signal);
       if (slot.controller.signal.aborted || TERMINAL.has(task.status)) return;
       if (task.threadId) {
-        const progress = this._threadState(task.threadId);
+        const progress = this._threadState(task.threadId, task.runnerKind || 'codex');
         task.conversationTurns = progress.turns;
         if (progress.turns >= this.maxConversationTurns) {
           task.prompt = this._handoffPrompt(progress.latest || this.tasks.get(task.previousTaskId) || task, task.continuationPrompt || task.prompt, task.originalPrompt || task.prompt);
@@ -522,7 +529,10 @@ export class TaskEngine extends EventEmitter {
       if (slot.controller.signal.aborted || TERMINAL.has(task.status)) return;
       const output = await this.runner({ task: clone(task), cwd: task.executionCwd, prompt: task.prompt, model: task.model, threadId: task.threadId, signal: slot.controller.signal, onEvent: event => {
         if (this.closed) return;
-        const id = event?.value?.type === 'thread.started' ? event.value.thread_id : null;
+        const value = event?.stream === 'stdout' ? event.value : null;
+        const id = task.runnerKind === 'dsh'
+          ? (value?.type === 'session' ? value.sessionId : null)
+          : (value?.type === 'thread.started' ? value.thread_id : null);
         if (typeof id === 'string' && id !== task.threadId) {
           task.threadId = id;
           this._persist().catch(error => this.emit('persistenceError', error));
@@ -625,7 +635,13 @@ export class TaskEngine extends EventEmitter {
         ? 'Codex CLI not found; set CODEX_CLI_PATH or pass --codex'
         : `Codex CLI probe failed (${probeError.code || 'error'})`;
     }
-    const value = { initialized: this.initialized, active: this.active.size, maxConcurrency: this.maxConcurrency, maxConversationTurns: this.maxConversationTurns, codex: codex ? `${codex.file} ${codex.prefix.join(' ')}`.trim() : null, codexAvailable, codexVersion, authConfigured: authenticated, authenticated, error };
+    let dshAvailable = false; let dshVersion = null;
+    try {
+      const dsh = await resolveDshCommand(this.dshCommand);
+      const version = await execFileAsync(dsh.file, [...dsh.prefix, '--version'], { windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 });
+      dshVersion = String(version.stdout || '').trim().slice(0, 200) || null; dshAvailable = true;
+    } catch { /* Availability only; never launch a model request from the health probe. */ }
+    const value = { initialized: this.initialized, active: this.active.size, maxConcurrency: this.maxConcurrency, maxConversationTurns: this.maxConversationTurns, codex: codex ? `${codex.file} ${codex.prefix.join(' ')}`.trim() : null, codexAvailable, codexVersion, authConfigured: authenticated, authenticated, error, dshAvailable, dshVersion };
     this._healthCache = { checkedAt: Date.now(), value };
     return clone(value);
   }

@@ -19,6 +19,7 @@ npm test
 | HTTP 与 DSH | Host/Origin/认证、双事件流、游标分页、六个工具注册、参数验证、取消信号、响应上限、凭据不回显 |
 | CLI | 中文与空格路径、参数原文、任务提交与查询、续接与交接、错误退出、discovery 地址验证 |
 | 控制台逻辑 | 文本安全渲染、草稿、双窗口状态同步、SSE 分片与重连、弹窗回退、接续提交期间的编辑保留 |
+| Agent 与双通道 | `agents.json` 原子持久化、Agent CRUD/校验、Codex/DSH 元数据派发、DSH JSON runner 会话续接与错误保留 |
 
 控制台测试在 Node VM 中执行真实 `web/app.mjs`，使用小型 DOM 和传输替身。它验证事件处理与状态变化；页面排版、浏览器弹窗策略和真实焦点行为需要以下人工验收。CI 在 Windows/Linux、Node.js 22/24 上运行 `check` 与 `test`。
 
@@ -39,5 +40,6 @@ node src/cli.mjs doctor
 4. 在终态任务上提交下一轮，检查新任务 ID、相同 thread/worktree 及轮次增加；勾选“新会话交接”，检查新 thread、同一 worktree 与历史关联。
 5. 在浏览器离线/恢复联网后检查连接状态、自动重连及草稿。若重启服务导致 token 轮换，使用 `araw open` 重新打开；旧窗口应显示凭据失效。
 6. 在 DSH 插件管理器安装并启用 `dsh-plugin/`，新建 Agent 会话调用 `araw_status`、`araw_submit`、`araw_task`、`araw_continue`，核对服务中的同一任务和 thread。安装运行时检查方式见插件 README。
+7. 在控制台保留 Codex 与 DSH 两个勾选项，提交一个只返回固定标记且不改文件的短任务；确认队列出现两个任务、`runnerKind` 分别为 `codex` / `dsh`，并且 DSH 任务结果带有 `session-*` 会话 ID。真实链路会产生模型调用费用。
 
 `doctor` 只检查 CLI 与本地认证配置。只有一次真实任务成功完成才能证明当时的模型上游可用。自动回归通过也不能替代浏览器视觉验收。
