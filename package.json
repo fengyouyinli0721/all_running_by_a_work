@@ -1,0 +1,16 @@
+{
+  "name": "all-running-by-a-work",
+  "version": "0.2.0",
+  "description": "Local DSH–Codex bridge with persistent parallel workers and isolated Git worktrees.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "bin": { "araw": "./src/cli.mjs" },
+  "scripts": {
+    "start": "node src/cli.mjs start",
+    "doctor": "node src/cli.mjs doctor",
+    "test": "node --test"
+  },
+  "license": "MIT",
+  "repository": "github:fengyouyinli0721/all_running_by_a_work"
+}

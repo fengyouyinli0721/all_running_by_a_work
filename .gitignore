@@ -1,0 +1,24 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.araw/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
+bridge.json
+state.json
+*.pid
+
+# Added by dsh-github-autopush
+__pycache__/
+.venv/
+venv/
+dist/
+build/
+*.pem
+*.key
+*.p12
+.credentials.yaml
+.tmp/

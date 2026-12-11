@@ -1,0 +1,447 @@
+const $ = id => document.getElementById(id);
+const storage = {
+  get(key) { try { return sessionStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { sessionStorage.setItem(key, value); } catch {} },
+  remove(key) { try { sessionStorage.removeItem(key); } catch {} },
+};
+const tokenKey = 'araw.token';
+let token = new URLSearchParams(location.hash.slice(1)).get('token') || storage.get(tokenKey) || '';
+if (token) storage.set(tokenKey, token);
+if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+const query = new URLSearchParams(location.search);
+let selectedTaskId = query.get('task') || '';
+let workerFilter = query.get('worker') || '';
+const draftKey = 'araw.draft';
+const statusNames = { queued: '排队中', preparing: '准备中', running: '运行中', succeeded: '完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
+const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+let state = { tasks: [], workers: [], settings: {} };
+let streamController;
+let reconnectTimer;
+let streamGeneration = 0;
+let retryDelay = 1000;
+let lastSync = '';
+let connected = false;
+let refreshVersion = 0;
+let refreshPromise;
+let detailTaskId = '';
+let fallbackView;
+let submitting = false;
+let continuing = false;
+const outputCache = new Map();
+const pendingActions = new Set();
+const followups = new Map();
+let framePending = false;
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = String(text);
+  return node;
+}
+function button(text, action, id, className = 'ghost small') {
+  const node = element('button', className, text);
+  node.type = 'button'; node.dataset.action = action;
+  if (id) node.dataset.id = id;
+  return node;
+}
+function date(value) { return value ? new Date(value).toLocaleString() : '—'; }
+function taskField(task, key) { return task?.[key] ?? task?.engine?.[key]; }
+function turns(task) { return Number(taskField(task, 'conversationTurns')) || 0; }
+function turnLimit() { return Number(state.settings?.maxConversationTurns ?? state.settings?.sessionTurnLimit) || 90; }
+function continuationLabel(task) {
+  const previousId = taskField(task, 'previousTaskId');
+  if (!previousId) return '首次任务';
+  const previous = state.tasks.find(item => item.id === previousId);
+  const thread = taskField(task, 'threadId') || task.result?.threadId;
+  const previousThread = taskField(previous, 'threadId') || previous?.result?.threadId;
+  if (thread && thread === previousThread) return '同会话接续';
+  return previous ? '新会话交接' : '关联上一轮任务';
+}
+function taskUrl(taskId = '', workerId = '', withToken = false) {
+  const url = new URL(location.pathname, location.origin);
+  if (taskId) url.searchParams.set('task', taskId);
+  if (workerId) url.searchParams.set('worker', workerId);
+  if (withToken && token) url.hash = new URLSearchParams({ token }).toString();
+  return url;
+}
+function updateUrl() { history.replaceState(null, '', taskUrl(selectedTaskId, workerFilter)); }
+function notice(message) { $('notice').textContent = message; }
+function connection(label, kind, detail) {
+  $('health').textContent = label; $('health').className = `pill ${kind || ''}`;
+  $('connection-detail').textContent = detail;
+}
+async function api(path, options = {}) {
+  if (!token) throw new Error('缺少访问令牌，请通过 araw open 重新打开页面');
+  const response = await fetch(`/api${path}`, { ...options, signal: options.signal || AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(options.headers || {}) } });
+  let value;
+  try { value = await response.json(); }
+  catch {
+    if (response.ok) throw new Error('服务响应未完整读取');
+    value = {};
+  }
+  if (!response.ok) {
+    const error = new Error(value.error || `HTTP ${response.status}`);
+    error.status = response.status;
+    if (response.status === 401) {
+      stopStream(); connection('凭据已失效', 'bad', '请通过 araw open 重新打开页面；本窗口草稿已保留。');
+    }
+    throw error;
+  }
+  return value;
+}
+function submissionError(error) {
+  return error.status && error.status < 500
+    ? `${error.message}（草稿已保留）`
+    : `${error.message}。提交结果尚未确认，请先刷新并检查队列，避免重复提交；草稿已保留。`;
+}
+function outputText(event) {
+  const value = event?.value;
+  if (typeof value === 'string') return value;
+  if (typeof value?.item?.text === 'string') return value.item.text;
+  if (typeof value?.item?.command === 'string') return `$ ${value.item.command}`;
+  try { return JSON.stringify(value) || ''; } catch { return ''; }
+}
+function rememberOutput(event) {
+  if (event?.type !== 'output' || !event.taskId) return;
+  const list = outputCache.get(event.taskId) || [];
+  if (!event.id || !list.some(item => item.id === event.id)) list.push(event);
+  list.sort((a, b) => (a.id || 0) - (b.id || 0));
+  outputCache.set(event.taskId, list.slice(-40));
+}
+function taskOutput(task, count = 4) {
+  const output = task.result?.lastMessage || task.result?.text || task.result?.message;
+  const recent = (outputCache.get(task.id) || []).map(outputText).filter(Boolean).slice(-count).join('\n');
+  return [output, recent && (!output || !recent.endsWith(String(output)) ? recent : '')].filter(Boolean).join('\n\n');
+}
+function visibleTasks() {
+  if (selectedTaskId) return state.tasks.filter(task => task.id === selectedTaskId);
+  return state.tasks.filter(task => !workerFilter || task.workerId === workerFilter).slice().reverse();
+}
+async function hydrateOutput() {
+  const tasks = visibleTasks().slice(0, 15);
+  await Promise.all(tasks.map(async task => {
+    try {
+      const list = await api(`/tasks/${encodeURIComponent(task.id)}/events?after=0&limit=40&tail=1`);
+      for (const event of Array.isArray(list) ? list : []) rememberOutput(event);
+    } catch {}
+  }));
+  scheduleRender();
+}
+function scheduleRender() {
+  if (framePending) return;
+  framePending = true;
+  requestAnimationFrame(() => { framePending = false; render(); });
+}
+function acceptState(value) {
+  if (!Array.isArray(value?.tasks) || !Array.isArray(value?.workers)) return;
+  state = value; refreshVersion++; lastSync = date(Date.now());
+  if (connected) connection('实时已连接', 'ok', `共享服务实时同步 · 最近更新 ${lastSync}`);
+  scheduleRender();
+}
+async function refresh({ outputs = true } = {}) {
+  if (refreshPromise) return refreshPromise;
+  const version = refreshVersion;
+  refreshPromise = (async () => {
+    try {
+      const value = await api('/state');
+      if (version === refreshVersion) acceptState(value);
+      if (outputs) await hydrateOutput();
+    } catch (error) {
+      if (error.status !== 401) {
+        connection('无法同步', 'bad', `显示最后一次数据（${lastSync || '尚未同步'}）；${error.message}`);
+      }
+    }
+  })().finally(() => { refreshPromise = null; });
+  return refreshPromise;
+}
+function syncOptions(select, first, ids) {
+  const value = select.value;
+  const wanted = ['', ...ids];
+  if ([...select.options].map(option => option.value).join('|') === wanted.join('|')) return;
+  const options = [new Option(first, ''), ...ids.map(id => new Option(id, id))];
+  select.replaceChildren(...options); select.value = wanted.includes(value) ? value : '';
+}
+function render() {
+  const workerIds = state.workers.map(worker => worker.id);
+  if (workerFilter && !workerIds.includes(workerFilter)) workerIds.push(workerFilter);
+  syncOptions($('worker'), '自动分配', workerIds);
+  syncOptions($('worker-filter'), '全部 worker', workerIds);
+  $('worker-filter').value = workerFilter;
+  $('open-worker').disabled = !workerFilter;
+  $('view-title').textContent = selectedTaskId ? '独立任务视图' : workerFilter ? `${workerFilter} 的任务` : '实时队列';
+  const tasks = visibleTasks();
+  $('summary').textContent = `${tasks.length} / ${state.tasks.length} 个任务 · ${state.tasks.filter(t => ['preparing', 'running'].includes(t.status)).length} 个运行中`;
+  const workers = state.workers.map(worker => {
+    const node = element('div', `worker ${['running', 'preparing'].includes(worker.status) ? 'running' : ''}`);
+    node.append(element('strong', '', worker.id), element('span', '', worker.taskId ? `${statusNames[worker.status] || worker.status} · ${worker.taskId.slice(0, 8)}` : '空闲'));
+    const actions = element('div', 'task-actions');
+    actions.append(button('查看槽位', 'filter-worker', worker.id), button('独立窗口', 'open-worker', worker.id));
+    if (worker.taskId) actions.append(button('当前任务', 'select-task', worker.taskId), button('任务窗口', 'open-task', worker.taskId));
+    node.append(actions); return node;
+  });
+  $('workers').replaceChildren(...workers);
+  $('tasks').replaceChildren(...(tasks.length ? tasks.map(taskCard) : [element('div', 'empty', selectedTaskId ? '此任务尚未同步或已不存在。可刷新重试或查看全部任务。' : '没有符合条件的任务。可从左侧提交任务。')]));
+  renderDetail();
+}
+function taskCard(task) {
+  const node = element('article', 'task');
+  const head = element('div', 'task-head');
+  const title = element('span', 'task-title', task.title || String(task.prompt || '').slice(0, 80));
+  title.title = task.title || task.prompt || '';
+  const status = element('span', 'status', statusNames[task.status] || task.status);
+  if (Object.hasOwn(statusNames, task.status)) status.classList.add(task.status);
+  head.append(title, status); node.append(head);
+  node.append(element('div', 'task-meta', `${task.workerId || '—'} · ${task.isolation === 'shared' ? '共享目录' : '独立 worktree'} · ${date(task.createdAt)}`));
+  const threadId = taskField(task, 'threadId') || task.result?.threadId;
+  node.append(element('div', 'task-meta', `会话 ${threadId || '待建立'} · 轮次 ${turns(task)} / ${turnLimit()} · ${continuationLabel(task)}`));
+  if (task.executionCwd) node.append(element('div', 'task-meta path', `📁 ${task.executionCwd}`));
+  if (task.error) node.append(element('div', 'task-error', task.error));
+  const output = taskOutput(task);
+  if (output) node.append(element('pre', 'task-output', output.slice(-5000)));
+  const actions = element('div', 'task-actions');
+  actions.append(button(terminal.has(task.status) ? '详情 / 接续' : '查看详情', 'select-task', task.id), button('独立窗口', 'open-task', task.id));
+  if (['queued', 'preparing', 'running'].includes(task.status)) actions.append(button('取消', 'cancel', task.id));
+  if (['failed', 'cancelled', 'interrupted'].includes(task.status)) actions.append(button('重试', 'retry', task.id));
+  actions.append(button('复制任务 ID', 'copy', task.id));
+  for (const item of actions.children) if (pendingActions.has(`${item.dataset.action}:${task.id}`)) item.disabled = true;
+  node.append(actions); return node;
+}
+function saveFollowup() {
+  if (!detailTaskId) return;
+  const value = { prompt: $('followup-prompt').value, freshSession: $('fresh-session').checked };
+  followups.set(detailTaskId, value);
+  storage.set(`araw.followup:${detailTaskId}`, JSON.stringify(value));
+}
+function readFollowup(id) {
+  if (followups.has(id)) return followups.get(id);
+  try { return JSON.parse(storage.get(`araw.followup:${id}`)) || {}; } catch { return {}; }
+}
+function renderDetail() {
+  const task = state.tasks.find(item => item.id === selectedTaskId);
+  $('task-detail').hidden = !task;
+  if (!task) return;
+  if (detailTaskId !== task.id) {
+    saveFollowup(); detailTaskId = task.id;
+    const draft = readFollowup(task.id);
+    $('followup-prompt').value = draft.prompt || '';
+    $('fresh-session').checked = Boolean(draft.freshSession);
+    $('continue-status').textContent = '';
+  }
+  $('detail-title').textContent = task.title || '任务详情';
+  $('detail-meta').textContent = `任务 ${task.id} · ${statusNames[task.status] || task.status}\n会话 ${taskField(task, 'threadId') || task.result?.threadId || '待建立'} · 轮次 ${turns(task)} / ${turnLimit()} · ${continuationLabel(task)}\n目录 ${task.executionCwd || task.cwd || '—'}`;
+  const links = [button('独立窗口', 'open-task', task.id), button('复制任务 ID', 'copy', task.id)];
+  for (const [key, label] of [['previousTaskId', '上一轮任务'], ['rootTaskId', '起始任务']]) {
+    const id = taskField(task, key);
+    if (id && id !== task.id) links.push(button(`${label} · ${id.slice(0, 8)}`, 'select-task', id));
+  }
+  for (const child of state.tasks.filter(item => taskField(item, 'previousTaskId') === task.id)) links.push(button(`下一轮 · ${child.id.slice(0, 8)}`, 'select-task', child.id));
+  $('detail-links').replaceChildren(...links);
+  $('detail-prompt').textContent = task.prompt || '';
+  $('detail-output').textContent = [task.error, taskOutput(task, 40)].filter(Boolean).join('\n\n') || '暂时没有输出。';
+  const canContinue = terminal.has(task.status);
+  $('continue-form').hidden = !canContinue;
+  $('continue-unavailable').hidden = canContinue;
+  $('continue-unavailable').textContent = '任务结束后可提交下一轮指令；运行期间输入的草稿会保留。';
+  const forced = turns(task) >= turnLimit() || !(taskField(task, 'threadId') || task.result?.threadId);
+  $('continue-hint').textContent = forced
+    ? `本轮已达到 ${turnLimit()} 轮上限或尚无可复用会话；服务将以新会话交接，继承当前目录与槽位。`
+    : '默认继续关联会话；勾选后创建新会话并携带交接，继承当前目录与槽位。草稿保留在本窗口。';
+  $('submit-continue').disabled = continuing;
+}
+function selectTask(id) {
+  saveFollowup(); selectedTaskId = id; updateUrl(); render();
+  hydrateOutput(); $('task-detail').scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+}
+function selectWorker(id) {
+  saveFollowup(); selectedTaskId = ''; workerFilter = id; updateUrl(); render(); hydrateOutput();
+}
+function openView(taskId, workerId) {
+  if (!token) { notice('缺少访问令牌，请通过 araw open 重新打开。'); return; }
+  const popup = window.open(taskUrl(taskId, workerId, true).href, '_blank', 'popup,width=1100,height=850');
+  if (!popup) {
+    fallbackView = { taskId, workerId };
+    $('popup-fallback').hidden = false;
+    notice('浏览器拦截了独立窗口。请允许本站弹出窗口，或点击“在本页查看”。');
+  } else {
+    try { popup.opener = null; } catch {}
+    $('popup-fallback').hidden = true;
+    notice('已打开独立窗口；各窗口连接同一共享服务。');
+  }
+}
+async function onAction(event) {
+  const target = event.target.closest('[data-action]');
+  if (!target) return;
+  const { action, id } = target.dataset;
+  if (action === 'select-task') return selectTask(id);
+  if (action === 'filter-worker') return selectWorker(id);
+  if (action === 'open-task') return openView(id, '');
+  if (action === 'open-worker') return openView('', id);
+  if (action === 'copy') {
+    try { await navigator.clipboard.writeText(id); notice('任务 ID 已复制。'); }
+    catch { notice(`无法访问剪贴板，请从任务详情复制 ID：${id}`); }
+    return;
+  }
+  if (!['cancel', 'retry'].includes(action)) return;
+  const key = `${action}:${id}`;
+  if (pendingActions.has(key)) return;
+  pendingActions.add(key); target.disabled = true;
+  try {
+    await api(`/tasks/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: '{}' });
+    notice(action === 'cancel' ? '取消请求已提交。' : '重试已加入队列。'); await refresh();
+  } catch (error) { notice(error.message); }
+  finally { pendingActions.delete(key); scheduleRender(); }
+}
+function saveDraft() {
+  storage.set(draftKey, JSON.stringify({ title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, shared: $('shared').checked }));
+}
+function restoreDraft() {
+  try {
+    const draft = JSON.parse(storage.get(draftKey)) || {};
+    for (const id of ['title', 'cwd', 'prompt', 'model']) $(id).value = draft[id] || '';
+    $('shared').checked = Boolean(draft.shared);
+    const worker = draft.worker || workerFilter;
+    if (worker) { $('worker').append(new Option(worker, worker)); $('worker').value = worker; }
+  } catch {}
+}
+function stopStream() {
+  streamGeneration++; connected = false;
+  clearTimeout(reconnectTimer); streamController?.abort();
+}
+function consumeFrame(frame) {
+  let type = 'message'; const data = [];
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('event:')) type = line.slice(6).trim();
+    if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+  }
+  if (!data.length) return;
+  try {
+    const value = JSON.parse(data.join('\n'));
+    if (type === 'state' || type === 'message') acceptState(value);
+    if (type === 'task-event') {
+      rememberOutput(value); scheduleRender();
+      if (value.type !== 'output') refresh({ outputs: false });
+    }
+  } catch { notice('收到无法解析的同步数据，正在重新同步。'); refresh(); }
+}
+async function connectEvents() {
+  stopStream();
+  if (!token) { connection('缺少访问令牌', 'bad', '请通过 araw open 打开工作台；本窗口草稿会保留。'); return; }
+  const generation = streamGeneration;
+  streamController = new AbortController();
+  const controller = streamController;
+  let watchdog = setTimeout(() => controller.abort(), 15000);
+  let reader;
+  connection('连接中…', '', '正在连接共享服务，已有内容和草稿保留。');
+  try {
+    const response = await fetch('/api/events', { headers: { Authorization: `Bearer ${token}` }, signal: streamController.signal });
+    if (generation !== streamGeneration) return;
+    if (!response.ok) {
+      if (response.status === 401) {
+        connection('凭据已失效', 'bad', '请通过 araw open 重新打开页面；本窗口草稿已保留。'); return;
+      }
+      throw new Error(`HTTP ${response.status}`);
+    }
+    if (!response.body) throw new Error('浏览器不支持流式同步');
+    connected = true; retryDelay = 1000;
+    connection('实时已连接', 'ok', `共享服务实时同步${lastSync ? ` · 最近更新 ${lastSync}` : ''}`);
+    refresh();
+    reader = response.body.getReader();
+    clearTimeout(watchdog); watchdog = setTimeout(() => controller.abort(), 45000);
+    const decoder = new TextDecoder(); let buffer = '';
+    try {
+      while (generation === streamGeneration) {
+        const { value, done } = await reader.read();
+        if (generation !== streamGeneration) break;
+        if (done) break;
+        clearTimeout(watchdog); watchdog = setTimeout(() => controller.abort(), 45000);
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+        let boundary;
+        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+          consumeFrame(buffer.slice(0, boundary)); buffer = buffer.slice(boundary + 2);
+        }
+      }
+    } finally { reader.releaseLock(); }
+    if (generation === streamGeneration) throw new Error('实时连接已断开');
+  } catch (error) {
+    if (generation !== streamGeneration) return;
+    connected = false;
+    const delay = retryDelay; retryDelay = Math.min(retryDelay * 2, 15000);
+    const reason = error.name === 'AbortError' ? '实时连接超时' : error.message;
+    connection('断线重连中…', '', `${reason} · ${delay / 1000} 秒后重试 · 最后同步 ${lastSync || '尚未同步'}，草稿保留`);
+    reconnectTimer = setTimeout(connectEvents, delay);
+  } finally { clearTimeout(watchdog); }
+}
+$('task-form').addEventListener('input', saveDraft);
+$('task-form').addEventListener('change', saveDraft);
+$('followup-prompt').addEventListener('input', saveFollowup);
+$('fresh-session').addEventListener('change', saveFollowup);
+$('task-form').onsubmit = async event => {
+  event.preventDefault(); if (submitting) return;
+  submitting = true; $('submit-task').disabled = true; $('form-status').textContent = '提交中…';
+  const payload = { title: $('title').value.trim() || undefined, cwd: $('cwd').value.trim(), prompt: $('prompt').value.trim(), workerId: $('worker').value || undefined, model: $('model').value.trim() || undefined, isolation: $('shared').checked ? 'shared' : 'worktree' };
+  if (!payload.prompt) { submitting = false; $('submit-task').disabled = false; $('form-status').textContent = '请输入任务指令。'; return; }
+  const originalTitle = $('title').value; const originalPrompt = $('prompt').value;
+  try {
+    const result = await api('/tasks', { method: 'POST', body: JSON.stringify(payload) });
+    const task = result.task || result;
+    if (!task?.id) throw new Error('服务未返回任务标识');
+    if ($('title').value === originalTitle) $('title').value = '';
+    if ($('prompt').value === originalPrompt) $('prompt').value = '';
+    saveDraft(); $('form-status').textContent = '已加入队列，可在详情中 follow-up 接续。';
+    if (task?.id) { state.tasks = [...state.tasks.filter(item => item.id !== task.id), task]; selectTask(task.id); }
+    await refresh();
+  } catch (error) { $('form-status').textContent = submissionError(error); }
+  finally { submitting = false; $('submit-task').disabled = false; }
+};
+$('continue-form').onsubmit = async event => {
+  event.preventDefault(); if (continuing) return;
+  const id = detailTaskId;
+  const task = state.tasks.find(item => item.id === id);
+  if (!task || !terminal.has(task.status)) return;
+  const prompt = $('followup-prompt').value.trim();
+  if (!prompt) { $('continue-status').textContent = '请输入下一轮指令。'; return; }
+  const draft = { prompt: $('followup-prompt').value, freshSession: $('fresh-session').checked };
+  saveFollowup(); continuing = true; $('submit-continue').disabled = true; $('continue-status').textContent = '提交下一轮…';
+  try {
+    const result = await api(`/tasks/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({ prompt, freshSession: draft.freshSession }) });
+    if (!result.task?.id) throw new Error('服务未返回下一轮任务，请刷新确认，避免重复提交');
+    const current = readFollowup(id);
+    if (current.prompt === draft.prompt && current.freshSession === draft.freshSession) {
+      followups.delete(id); storage.remove(`araw.followup:${id}`);
+      if (detailTaskId === id) { $('followup-prompt').value = ''; $('fresh-session').checked = false; }
+    }
+    const next = result.task;
+    state.tasks = [...state.tasks.filter(item => item.id !== next.id), next];
+    notice('下一轮已加入队列；可查看上一轮与起始任务的关联。');
+    if (detailTaskId === id) selectTask(next.id);
+    await refresh();
+  } catch (error) { if (detailTaskId === id) $('continue-status').textContent = submissionError(error); else notice(submissionError(error)); }
+  finally { continuing = false; $('submit-continue').disabled = false; }
+};
+document.addEventListener('click', onAction);
+$('worker-filter').onchange = () => selectWorker($('worker-filter').value);
+$('open-worker').onclick = () => openView('', workerFilter);
+$('show-all').onclick = () => selectWorker('');
+$('close-detail').onclick = () => { saveFollowup(); selectedTaskId = ''; updateUrl(); render(); hydrateOutput(); };
+$('popup-fallback').onclick = () => { if (fallbackView) { if (fallbackView.taskId) selectTask(fallbackView.taskId); else selectWorker(fallbackView.workerId); } $('popup-fallback').hidden = true; };
+$('refresh').onclick = () => { refresh(); refreshHealth(); connectEvents(); };
+$('clear-token').onclick = () => {
+  stopStream(); token = ''; storage.remove(tokenKey);
+  connection('已清除本页凭据', '', '本窗口已停止连接，其他窗口与后台任务继续运行；草稿保留。');
+};
+window.addEventListener('online', () => { if (token) { refresh(); connectEvents(); } });
+window.addEventListener('offline', () => { stopStream(); connection('浏览器离线', 'bad', `最后同步 ${lastSync || '尚未同步'}；联网后自动重连，草稿保留。`); });
+window.addEventListener('pagehide', () => { saveDraft(); saveFollowup(); stopStream(); });
+window.addEventListener('pageshow', event => { if (event.persisted && token) { refresh(); connectEvents(); } });
+window.addEventListener('popstate', () => { const params = new URLSearchParams(location.search); saveFollowup(); selectedTaskId = params.get('task') || ''; workerFilter = params.get('worker') || ''; render(); hydrateOutput(); });
+async function refreshHealth() {
+  try {
+    const health = await api('/health');
+    const authConfigured = health.authConfigured ?? health.authenticated;
+    $('codex-health').textContent = health.codexAvailable ? `Codex ${health.codexVersion || '可用'} · ${authConfigured ? '认证已配置' : '认证未配置'}` : 'Codex CLI 未就绪';
+    $('codex-health').className = `pill ${health.codexAvailable && authConfigured ? 'ok' : 'bad'}`;
+    $('codex-health').title = '认证配置检测，不代表请求已验证成功';
+  } catch { $('codex-health').textContent = 'Codex 状态未知'; $('codex-health').className = 'pill'; }
+}
+restoreDraft();
+refresh(); refreshHealth(); connectEvents();

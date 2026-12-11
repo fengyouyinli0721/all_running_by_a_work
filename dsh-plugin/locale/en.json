@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "All running by a work",
+    "description": "Submit, inspect, continue, hand off, cancel, and retry parallel Codex tasks managed by the local dashboard. Tasks use isolated Git worktrees by default.",
+    "detail": "docs/DETAIL.md"
+  }
+}

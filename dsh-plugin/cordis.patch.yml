@@ -1,0 +1,5 @@
+- insert:
+    - id: all-running-by-a-work-dsh
+      name: '@local/all-running-by-a-work-dsh'
+      config:
+        dataDir: ''

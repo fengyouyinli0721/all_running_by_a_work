@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>All running by a work</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div><span class="mark">ARAW</span><h1>All running by a work</h1><p>DSH × Codex 并行工作台</p></div>
+    <div class="header-actions"><span id="health" class="pill" role="status">连接中…</span><span id="codex-health" class="pill">Codex 检查中…</span><button id="refresh" class="ghost">刷新 / 重连</button></div>
+  </header>
+  <div class="connection-bar"><span id="connection-detail" role="status">正在连接本地共享服务…</span><span id="notice" role="status" aria-live="polite"></span><button id="popup-fallback" class="ghost small" hidden>在本页查看</button></div>
+  <main class="layout">
+    <section class="panel composer">
+      <div class="panel-head"><h2>提交任务</h2><span class="hint">默认独立 worktree</span></div>
+      <form id="task-form">
+        <label>任务标题<input id="title" name="title" maxlength="100" placeholder="例如：修复登录页测试"></label>
+        <label>工作目录<input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"></label>
+        <label>给 Codex 的指令<textarea id="prompt" name="prompt" required rows="7" maxlength="20000" placeholder="明确写出要完成、验证和交付的内容"></textarea></label>
+        <div class="row"><label>工作槽位<select id="worker" name="worker"><option value="">自动分配</option></select></label><label>模型（可选）<input id="model" name="model" placeholder="默认配置"></label></div>
+        <label class="check"><input id="shared" type="checkbox"> 共享原目录（仅在任务不会同时改文件时使用）</label>
+        <button id="submit-task" class="primary" type="submit">加入队列</button><span id="form-status" class="form-status" role="status"></span>
+        <p class="hint">草稿保留在本窗口；提交后保留目录、槽位与模型。</p>
+      </form>
+    </section>
+    <section class="panel overview">
+      <div class="panel-head"><h2 id="view-title">实时队列</h2><span id="summary" class="hint"></span></div>
+      <div class="view-controls"><label>查看槽位<select id="worker-filter"><option value="">全部 worker</option></select></label><button id="open-worker" class="ghost small">独立打开此槽位</button><button id="show-all" class="ghost small">查看全部任务</button></div>
+      <div id="workers" class="workers"></div>
+      <section id="task-detail" class="task-detail" hidden aria-labelledby="detail-title">
+        <div class="panel-head"><h2 id="detail-title"></h2><button id="close-detail" class="ghost small">收起详情</button></div>
+        <div id="detail-meta" class="task-meta"></div><div id="detail-links" class="task-actions"></div>
+        <details><summary>查看本轮指令</summary><pre id="detail-prompt" class="task-output"></pre></details>
+        <pre id="detail-output" class="task-output" tabindex="0"></pre>
+        <form id="continue-form" hidden>
+          <label>下一轮指令<textarea id="followup-prompt" required maxlength="20000" rows="4" placeholder="补充要求，继续当前任务或交接给新会话"></textarea></label>
+          <label class="check"><input id="fresh-session" type="checkbox"> 新会话交接</label>
+          <p id="continue-hint" class="hint"></p>
+          <button id="submit-continue" class="primary" type="submit">提交下一轮</button><span id="continue-status" class="form-status" role="status"></span>
+        </form>
+        <p id="continue-unavailable" class="hint"></p>
+      </section>
+      <div id="tasks" class="tasks"><div class="empty">正在读取任务…</div></div>
+    </section>
+  </main>
+  <footer><span>本地共享服务 · 窗口实时同步，关闭页面不影响后台任务</span><button id="clear-token" class="ghost small">清除本页凭据</button></footer>
+  <script type="module" src="/app.mjs"></script>
+</body>
+</html>

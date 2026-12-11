@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "All running by a work 并行工作台",
+    "description": "通过 DSH Agent 提交、查询、多轮继续、交接、取消和重试由本地服务管理的多个 Codex 任务。默认每个任务使用独立 Git worktree。",
+    "detail": "docs/DETAIL.md"
+  }
+}
