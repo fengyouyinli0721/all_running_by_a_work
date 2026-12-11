@@ -34,7 +34,7 @@ test('runner consumes stderr exactly once across partial lines and preserves ful
 test('runner decodes split UTF8 bytes and flushes final JSON without newline', async () => {
   const events = [];
   const fake = fakeProcess(child => {
-    const bytes = Buffer.from(line({ type: 'thread.started', thread_id: '线程' }) + JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '你好🌏' } }));
+    const bytes = Buffer.from(line({ type: 'thread.started', thread_id: '线程' }) + line({ type: 'item.completed', item: { type: 'agent_message', text: '你好🌏' } }) + JSON.stringify({ type: 'turn.completed' }));
     for (const byte of bytes) child.stdout.write(Buffer.from([byte]));
     const warning = Buffer.from('警告🌏');
     for (const byte of warning) child.stderr.write(Buffer.from([byte]));
@@ -50,15 +50,20 @@ test('runner retains thread and final message after more than the event retentio
     child.stdout.write(line({ type: 'thread.started', thread_id: 'retained-thread' }));
     child.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'retained result' } }));
     for (let i = 0; i < 1200; i++) child.stdout.write(line({ type: 'turn.progress', i }));
+    child.stdout.write(line({ type: 'turn.completed' }));
     child.emit('close', 0, null);
   });
   const output = await run(fake);
   assert.equal(output.result.threadId, 'retained-thread'); assert.equal(output.result.lastMessage, 'retained result');
-  assert.equal(output.result.eventCount, 1202);
+  assert.equal(output.result.eventCount, 1203);
 });
 
 test('runner resumes the specified thread with literal argv and stdin prompt', async () => {
-  const fake = fakeProcess(child => child.emit('close', 0, null));
+  const fake = fakeProcess(child => {
+    child.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'resumed' } }));
+    child.stdout.write(line({ type: 'turn.completed' }));
+    child.emit('close', 0, null);
+  });
   const output = await run({ ...fake, cwd: 'some workspace', threadId: 'known-id', model: 'gpt-test' });
   assert.deepEqual(fake.invocation.args, ['--prefix', 'exec', '--json', '--color', 'never', '--sandbox', 'workspace-write', '-C', 'some workspace', '--model', 'gpt-test', 'resume', 'known-id', '-']);
   assert.equal(fake.invocation.options.shell, false); assert.equal(output.result.threadId, 'known-id');
@@ -83,6 +88,26 @@ test('runner allows a transient protocol error followed by a completed turn', as
     child.emit('close', 0, null);
   });
   const output = await run(fake); assert.equal(output.result.lastMessage, 'recovered');
+});
+
+test('runner rejects zero exit without a completed turn or completed agent message', async () => {
+  const incomplete = fakeProcess(child => {
+    child.stdout.write(line({ type: 'thread.started', thread_id: 'partial-thread' }));
+    child.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'partial result' } }));
+    child.emit('close', 0, null);
+  });
+  await assert.rejects(run(incomplete), error => {
+    assert.match(error.message, /without a completed turn/);
+    assert.equal(error.threadId, 'partial-thread');
+    assert.equal(error.result.lastMessage, 'partial result');
+    return true;
+  });
+
+  const noMessage = fakeProcess(child => {
+    child.stdout.write(line({ type: 'turn.completed' }));
+    child.emit('close', 0, null);
+  });
+  await assert.rejects(run(noMessage), /without an agent message/);
 });
 
 test('runner handles process launch failure and stdin EPIPE without uncaught events', async () => {

@@ -163,6 +163,18 @@ test('continuation rejects unfinished tasks and invalid options', async t => {
   assert.equal(engine.snapshot().settings.maxConversationTurns, 90);
 });
 
+test('task input limits match the DSH tool contract', async t => {
+  const { engine, cwd } = await continuationFixture(t);
+  await assert.rejects(engine.createTask({ prompt: 'x'.repeat(20001), cwd, isolation: 'shared' }), /prompt must be at most 20000/);
+  await assert.rejects(engine.createTask({ prompt: 'ok', cwd, isolation: 'shared', title: 42 }), /title must be a string/);
+  await assert.rejects(engine.createTask({ prompt: 'ok', cwd, isolation: 'shared', title: 'x'.repeat(101) }), /title must be at most 100/);
+  await assert.rejects(engine.createTask({ prompt: 'ok', cwd, isolation: 'shared', model: 42 }), /model must be a string/);
+  await assert.rejects(engine.createTask({ prompt: 'ok', cwd, isolation: 'shared', model: 'x'.repeat(101) }), /model must be at most 100/);
+  const task = await engine.createTask({ prompt: 'ok', cwd, isolation: 'shared' });
+  await waitFor(() => engine.getTask(task.id).status === 'succeeded');
+  await assert.rejects(engine.continueTask(task.id, { prompt: 'x'.repeat(20001) }), /prompt must be at most 20000/);
+});
+
 test('cancelling a queued task does not abort an active task on its worker', async t => {
   let release; let signal;
   const { engine, cwd } = await continuationFixture(t, { runner: input => { signal = input.signal; return new Promise(resolve => { release = resolve; }); } });
@@ -206,9 +218,9 @@ test('continuations sharing a reused worktree are serialized across workers', as
   await waitFor(() => engine.getTask(root.id).status === 'succeeded');
   // Hold the queue to assign distinct worker affinities to two branches of the
   // same terminal task; both still need the same execution-directory lock.
-  engine.closed = true;
+  engine._pumping = true;
   const a = await engine.continueTask(root.id); const b = await engine.continueTask(root.id);
-  engine.tasks.get(b.id).workerId = 'worker-2'; engine.closed = false; engine._pump();
+  engine.tasks.get(b.id).workerId = 'worker-2'; engine._pumping = false; engine._pump();
   await waitFor(() => [a, b].every(task => engine.getTask(task.id).status === 'succeeded'));
   assert.equal(peak, 1); assert.equal(new Set(paths).size, 1);
   assert.equal(engine.getTask(a.id).branch, engine.getTask(root.id).branch);
@@ -231,11 +243,11 @@ test('old ancestors and queued sibling continuations cannot bypass a thread turn
   const { engine, cwd, calls } = await continuationFixture(t, { maxConversationTurns: 2 });
   const root = await engine.createTask({ prompt: 'bounded objective', cwd, isolation: 'shared' });
   await waitFor(() => engine.getTask(root.id).status === 'succeeded');
-  engine.closed = true;
+  engine._pumping = true;
   const first = await engine.continueTask(root.id, { prompt: 'first sibling' });
   const second = await engine.continueTask(root.id, { prompt: 'second sibling' });
   assert.equal(first.threadId, 'thread-1'); assert.equal(second.threadId, 'thread-1');
-  engine.closed = false; engine._pump();
+  engine._pumping = false; engine._pump();
   await waitFor(() => [first, second].every(task => engine.getTask(task.id).status === 'succeeded'));
   assert.equal(calls[1].threadId, 'thread-1'); assert.equal(calls[2].threadId, null);
   assert.match(calls[2].prompt, /result-2/); assert.match(calls[2].prompt, /second sibling/);
@@ -270,4 +282,19 @@ test('persistence can recover after an earlier failed write', async t => {
   const target = join(data, 'state.json'); await rm(target); await mkdir(target);
   await assert.rejects(engine._persist()); await rm(target, { recursive: true });
   await engine._persist(); assert.ok(Array.isArray(JSON.parse(await readFile(target, 'utf8')).tasks));
+});
+
+test('closed engine rejects task lifecycle mutations without persisting queued work', async t => {
+  const { engine, cwd, data } = await continuationFixture(t);
+  const task = await engine.createTask({ prompt: 'finish before close', cwd, isolation: 'shared' });
+  await waitFor(() => engine.getTask(task.id).status === 'succeeded');
+  await engine.close();
+
+  await assert.rejects(engine.createTask({ prompt: 'new after close', cwd, isolation: 'shared' }), /closing or closed/);
+  await assert.rejects(engine.continueTask(task.id, { prompt: 'continue after close' }), /closing or closed/);
+  await assert.rejects(engine.retryTask(task.id), /closing or closed/);
+  await assert.rejects(engine.cancelTask(task.id), /closing or closed/);
+  const saved = JSON.parse(await readFile(join(data, 'state.json'), 'utf8'));
+  assert.equal(saved.tasks.length, 1);
+  assert.equal(saved.tasks[0].status, 'succeeded');
 });

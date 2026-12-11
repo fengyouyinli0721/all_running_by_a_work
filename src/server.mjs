@@ -164,6 +164,12 @@ export async function startBridge(options = {}) {
           const input = await body(req);
           const keys = ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model'];
           if (Object.keys(input).some(key => !keys.includes(key))) throw fail(400, 'Unknown task field');
+          for (const key of ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model']) {
+            if (input[key] !== undefined && input[key] !== null && typeof input[key] !== 'string') throw fail(400, `${key} must be a string`);
+          }
+          for (const [key, max] of [['prompt', 20000], ['title', 100], ['model', 100]]) {
+            if (typeof input[key] === 'string' && input[key].length > max) throw fail(400, `${key} must be at most ${max} characters`);
+          }
           try { return json(res, 201, await engine.createTask(input)); } catch (error) { throw fail(400, error.message); }
         }
         const match = /^\/api\/tasks\/([a-zA-Z0-9_-]+)(?:\/(events|cancel|retry|continue))?$/.exec(url.pathname);

@@ -8,6 +8,9 @@ import { StringDecoder } from 'node:string_decoder';
 
 const execFileAsync = promisify(execFile);
 const EVENT_LIMIT = 1000;
+const MAX_PROMPT_CHARS = 20_000;
+const MAX_TITLE_CHARS = 100;
+const MAX_MODEL_CHARS = 100;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const VALID_ISOLATION = new Set(['worktree', 'shared']);
 let cachedAutoCodexCommand;
@@ -132,9 +135,9 @@ export async function runCodex({ cwd, prompt, model, signal, onEvent, codexComma
   let settled = false;
   let stderrTail = '';
   let lastMessage = null;
-  let lastValue = null;
   let eventCount = 0;
   let protocolError = null;
+  let turnCompleted = false;
   let ioError = null;
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
   const buffers = { stdout: '', stderr: '' };
@@ -145,12 +148,15 @@ export async function runCodex({ cwd, prompt, model, signal, onEvent, codexComma
     let value;
     try { value = JSON.parse(line); } catch { value = line; }
     eventCount++;
-    lastValue = value;
     if (stream === 'stdout') {
       if (value?.type === 'thread.started' && typeof value.thread_id === 'string') threadId = value.thread_id;
       if (value?.type === 'item.completed' && value.item?.type === 'agent_message' && typeof value.item.text === 'string') lastMessage = value.item.text;
-      if (value?.type === 'turn.completed') protocolError = null;
-      if (value?.type === 'error' || value?.type === 'turn.failed') protocolError = value.error?.message || value.message || 'Codex turn failed';
+      if (value?.type === 'turn.started') { turnCompleted = false; lastMessage = null; }
+      if (value?.type === 'turn.completed') { turnCompleted = true; protocolError = null; }
+      if (value?.type === 'error' || value?.type === 'turn.failed') {
+        if (value?.type === 'turn.failed') turnCompleted = false;
+        protocolError = value.error?.message || value.message || 'Codex turn failed';
+      }
     }
     onEvent?.({ type: 'output', stream, value });
   };
@@ -201,13 +207,16 @@ export async function runCodex({ cwd, prompt, model, signal, onEvent, codexComma
     consume('stdout', decoders.stdout.end(), true);
     consume('stderr', decoders.stderr.end(), true);
     if (signal?.aborted) throw Object.assign(new Error('Process cancelled'), { code: 'CANCELLED', exitCode: exit.code });
-    if (exit.code !== 0 || protocolError || ioError) {
-      const error = new Error(protocolError || stderrTail.trim() || ioError?.message || `Codex exited with ${exit.signalName ? `signal ${exit.signalName}` : `code ${exit.code ?? 'unknown'}`}`);
+    if (exit.code !== 0 || protocolError || ioError || !turnCompleted || lastMessage === null) {
+      const protocolFailure = exit.code !== 0 ? null : !turnCompleted
+        ? 'Codex exited without a completed turn'
+        : lastMessage === null ? 'Codex completed a turn without an agent message' : null;
+      const error = new Error(protocolError || stderrTail.trim() || ioError?.message || protocolFailure || `Codex exited with ${exit.signalName ? `signal ${exit.signalName}` : `code ${exit.code ?? 'unknown'}`}`);
       error.exitCode = exit.code;
       if (ioError?.code) error.code = ioError.code;
       throw error;
     }
-    return { exitCode: exit.code, result: { threadId, lastMessage: lastMessage ?? lastValue, eventCount } };
+    return { exitCode: exit.code, result: { threadId, lastMessage, eventCount } };
   } catch (error) {
     const failure = asError(error);
     failure.threadId = threadId;
@@ -351,9 +360,16 @@ export class TaskEngine extends EventEmitter {
   }
 
   async createTask({ prompt, cwd, title, workerId, isolation = 'worktree', model } = {}) {
+    this._assertOpen();
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
+    if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt must be at most ${MAX_PROMPT_CHARS} characters`);
+    if (title !== undefined && title !== null && typeof title !== 'string') throw new Error('title must be a string');
+    if (typeof title === 'string' && title.length > MAX_TITLE_CHARS) throw new Error(`title must be at most ${MAX_TITLE_CHARS} characters`);
+    if (model !== undefined && model !== null && typeof model !== 'string') throw new Error('model must be a string');
+    if (typeof model === 'string' && model.length > MAX_MODEL_CHARS) throw new Error(`model must be at most ${MAX_MODEL_CHARS} characters`);
     if (!VALID_ISOLATION.has(isolation)) throw new Error("isolation must be 'worktree' or 'shared'");
     const canonical = await canonicalDirectory(cwd);
+    this._assertOpen();
     const ids = workerIds(this.maxConcurrency);
     if (workerId != null && !ids.includes(workerId)) throw new Error(`workerId must be one of ${ids.join(', ')}`);
     const assigned = workerId || ids[this._nextWorker++ % ids.length];
@@ -392,10 +408,12 @@ export class TaskEngine extends EventEmitter {
   }
 
   async continueTask(id, { prompt, freshSession = false } = {}) {
+    this._assertOpen();
     const previous = this.tasks.get(id);
     if (!previous) return null;
     if (!TERMINAL.has(previous.status)) throw new Error('Only a finished task can be continued');
     if (prompt != null && (typeof prompt !== 'string' || !prompt.trim())) throw new Error('prompt must be a nonempty string');
+    if (typeof prompt === 'string' && prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt must be at most ${MAX_PROMPT_CHARS} characters`);
     if (typeof freshSession !== 'boolean') throw new Error('freshSession must be a boolean');
     const request = prompt ?? 'Continue working toward the original goal.';
     const progress = this._threadState(previous.threadId);
@@ -415,6 +433,10 @@ export class TaskEngine extends EventEmitter {
   }
 
   getTask(id) { return clone(this.tasks.get(id) || null); }
+
+  _assertOpen() {
+    if (this.closed) throw new Error('Task engine is closing or closed');
+  }
 
   getEvents(id, after = 0) {
     if (!this.tasks.has(id)) return [];
@@ -531,6 +553,7 @@ export class TaskEngine extends EventEmitter {
   }
 
   async cancelTask(id) {
+    this._assertOpen();
     const task = this.tasks.get(id);
     if (!task) return null;
     if (TERMINAL.has(task.status)) return clone(task);
@@ -544,6 +567,7 @@ export class TaskEngine extends EventEmitter {
   }
 
   async retryTask(id) {
+    this._assertOpen();
     const task = this.tasks.get(id);
     if (!task) return null;
     if (!TERMINAL.has(task.status)) throw new Error('Only a finished task can be retried');

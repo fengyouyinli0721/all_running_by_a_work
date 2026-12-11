@@ -38,6 +38,9 @@ test('API continues a conversation and hands off at the turn limit', async () =>
     for (const invalid of [{ freshSession: 'true' }, { ignored: true }, { prompt: '' }]) {
       assert.equal((await request(`/api/tasks/${third.id}/continue`, invalid)).status, 400);
     }
+    assert.equal((await request('/api/tasks', { cwd, prompt: 42, isolation: 'shared' })).status, 400);
+    assert.equal((await request('/api/tasks', { cwd, prompt: 'x'.repeat(20001), isolation: 'shared' })).status, 400);
+    assert.equal((await request('/api/tasks', { cwd, prompt: 'ok', title: 42, isolation: 'shared' })).status, 400);
     assert.equal((await request('/api/tasks/missing/continue', {})).status, 404);
   } finally {
     await instance.close();

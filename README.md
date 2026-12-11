@@ -106,10 +106,13 @@ CLI 与服务的 `data-dir` 必须相同；默认是 `%USERPROFILE%\.all-running
 ## 开发与验证
 
 ```powershell
+npm run check
 npm test
 npm run doctor
 ```
 
-服务及 DSH bundle 仅依赖 Node.js 内置 API；测试使用替代 runner，不会调用模型或产生计费请求。
+`npm run check` 会检查服务、控制台、插件和测试脚本的 JavaScript 语法。`npm test` 会运行 bridge、DSH 工具、浏览器控制台状态机和 CLI 的确定性回归测试，使用替代 runner，不会调用模型或产生计费请求。GitHub Actions 会在 Node.js 22 和 24 的 Linux、Windows 环境运行两项检查。
+
+覆盖范围与真实浏览器、DSH 链路验收步骤见 [验证与验收](docs/TESTING.md)。
 
 许可证：MIT。

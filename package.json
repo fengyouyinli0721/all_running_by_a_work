@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/cli.mjs start",
     "doctor": "node src/cli.mjs doctor",
+    "check": "node scripts/check.mjs",
     "test": "node --test"
   },
   "license": "MIT",
