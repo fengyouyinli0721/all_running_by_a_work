@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launch } from '../scripts/launch.mjs';
+import { openBrowser } from '../src/browser-open.mjs';
 import { startBridge } from '../src/server.mjs';
 
 const temp = () => mkdtemp(join(tmpdir(), 'araw-launch-'));
@@ -86,4 +87,19 @@ test('launcher bounds readiness wait and reports the local log path without leak
     return true;
   });
   assert.equal(clock, 20000);
+});
+
+test('browser opener launches an explicit new browser window and reports spawn failures', async () => {
+  let invocation; let released = false;
+  const result = await openBrowser('http://127.0.0.1:43120/#token=fixture', {
+    browserPath: process.execPath,
+    spawnProcess(file, args, options) {
+      invocation = { file, args, options };
+      return Object.assign(new EventEmitter(), { unref() {}, once(event, listener) { if (event === 'spawn') { queueMicrotask(listener); released = true; return this; } return EventEmitter.prototype.once.call(this, event, listener); } });
+    },
+  });
+  assert.equal(released, true); assert.equal(result.browser, invocation.file);
+  assert.deepEqual(invocation.args, ['--new-window', 'http://127.0.0.1:43120/#token=fixture']);
+  assert.equal(invocation.options.detached, true); assert.equal(invocation.options.windowsHide, true); assert.equal(invocation.options.shell, false);
+  await assert.rejects(openBrowser('http://127.0.0.1:1', { browserPath: 'C:\\not-found.exe', spawnProcess: () => { const child = new EventEmitter(); queueMicrotask(() => child.emit('error', new Error('spawn failed'))); return child; } }), /spawn failed/);
 });

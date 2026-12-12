@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { resolve } from 'node:path';
 import { runDsh } from '../src/dsh-runner.mjs';
 
 function fakeProcess(script) {
@@ -26,8 +27,8 @@ test('DSH runner parses session, text and final events and resumes the exact ses
     child.stdout.write(line({ type: 'final', sessionId: 'session-abc', reason: { kind: 'completed' }, text: '你好 DSH' }));
     child.emit('close', 0, null);
   });
-  const output = await run({ ...fake, threadId: 'session-abc' });
-  assert.deepEqual(fake.invocation.args, ['--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '--add-dir', 'C:/repo', '--session-id', 'session-abc', '-']);
+  const output = await run({ ...fake, threadId: 'session-abc', additionalDirectories: ['C:/agent-tools'] });
+  assert.deepEqual(fake.invocation.args, ['--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '--add-dir', 'C:/repo', '--add-dir', resolve('C:/agent-tools'), '--session-id', 'session-abc', '-']);
   assert.equal(fake.invocation.options.shell, false); assert.equal(fake.invocation.input, '检查项目');
   assert.equal(output.result.threadId, 'session-abc'); assert.equal(output.result.lastMessage, '你好 DSH');
 });

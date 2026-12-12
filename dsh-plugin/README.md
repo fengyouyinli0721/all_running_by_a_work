@@ -1,12 +1,13 @@
 # All running by a work — DSH bundle
 
-This Host bundle connects DSH to the local Codex queue. Install this directory through **Plugins → Add plugin** after starting the service under the same OS account. It adds six Agent tools:
+This Host bundle connects DSH to the local Codex queue. Install this directory through **Plugins → Add plugin** after starting the service under the same OS account. It adds seven Agent tools:
 
 | Tool | Purpose |
 | --- | --- |
 | `araw_status` | Latest 100 task summaries, total/state counts, workers, settings, and Codex readiness |
 | `araw_submit` | Submit a task with a required absolute `cwd`; Git worktree isolation is the default |
 | `araw_task` | Task, result, thread/lineage fields, and recent ordered events; optional `after` cursor |
+| `araw_delegate` | Create linked Codex or DSH child windows under a parent task |
 | `araw_continue` | Continue a finished task with a new prompt, or hand it off with `freshSession:true` |
 | `araw_cancel` | Cancel a queued/running task and stop its active process tree |
 | `araw_retry` | Retry a failed, cancelled, or interrupted task with saved execution settings |
@@ -19,7 +20,7 @@ This Host bundle connects DSH to the local Codex queue. Install this directory t
 4. Inspect the **new** returned task ID. Repeat continuation against the latest task in the conversation chain.
 5. For an explicit fresh-session handoff, call `araw_continue({taskId:"…", prompt:"Continue with the next stage", freshSession:true})`. The service prepares the handoff context and reuses saved execution settings.
 
-The status request uses `GET /api/status`: it returns at most the latest 100 summaries with `totalTasks`, `counts`, `workers`, `settings`, and `hasMore`. Summaries omit large prompts/results/errors. Use a known task ID with `araw_task` for older tasks; a complete history listing is not exposed by the status tool. Task/event HTTP bodies are streamed with a hard 16 MiB cap.
+The status request uses `GET /api/status`: it returns at most the latest 100 summaries with `totalTasks`, `counts`, `workers`, `settings`, and `hasMore`. Summaries omit large prompts/results/errors. Use a known task ID with `araw_task` for older tasks; a complete history listing is not exposed by the status tool. `araw_delegate` creates linked Codex or DSH child windows under a parent task. Task/event HTTP bodies are streamed with a hard 16 MiB cap.
 
 The continuation request is `POST /api/tasks/:id/continue` with `{prompt,freshSession}`. The service returns `{task}`; the tool returns `{ok:true,task}` with no extra nesting. Task fields such as `threadId`, `conversationTurns`, `previousTaskId`, and `rootTaskId` pass through unchanged. Use `araw_status` to inspect the configured per-session turn limit (service default 90, configurable from 1 through 100). The service resumes an available thread below that limit; a missing thread, a reached limit, or `freshSession:true` creates a fresh-session handoff carrying the original goal, latest result/error, and current request. Conversation turns reset for the new session while task lineage is retained. Nonterminal tasks and other rejected requests return `{ok:false,error}` with the service message.
 
@@ -37,7 +38,7 @@ Before installation:
 - Keep DSH's `tools` service and an Agent tool executor enabled. This bundle declares `inject=['tools']`; it does not replace the Agent preset.
 - Supply the absolute project directory on every submit. DSH's tool execution context does not contain a `cwd`; the plugin does not infer a project from the Desktop process directory.
 
-The manifest exports the bundle patch, English/Chinese metadata, and icon; its package file list includes the detail document. Installation is intentionally left to the main agent/operator. After installing, inspect the install result for `application`/warnings, verify all six tools in a new Agent session, call `araw_status`, and check both locale titles and the icon in Plugins. Replacing an already installed module generation can require a DSH restart. Live plugin registration and rendered inventory remain unverified until that step.
+The manifest exports the bundle patch, English/Chinese metadata, and icon; its package file list includes the detail document. Installation is intentionally left to the main agent/operator. After installing, inspect the install result for `application`/warnings, verify all seven tools in a new Agent session, call `araw_status`, and check both locale titles and the icon in Plugins. Replacing an already installed module generation can require a DSH restart. Live plugin registration and rendered inventory remain unverified until that step.
 
 ## Security and execution behavior
 
@@ -49,7 +50,7 @@ The default task mode creates a separate Git worktree from a clean source `HEAD`
 
 Run `node --test dsh-plugin/test/plugin.test.mjs` from the repository root, or `npm test --prefix dsh-plugin`. If a confined Windows environment blocks the test runner's subprocess pipe with `spawn EPERM`, Node 24 supports `node --test --test-isolation=none dsh-plugin/test/plugin.test.mjs`.
 
-The tests cover all six registrations and disposal, rollback on registration failure, exact continuation requests and response shape, fresh-session handoff, service errors, argument validation including required `cwd`, JSON rendering, token exclusion, cancellation, and submission/inspection against a real local bridge with a fake Codex runner.
+The tests cover all seven registrations and disposal, rollback on registration failure, exact continuation requests and response shape, fresh-session handoff, service errors, argument validation including required `cwd`, JSON rendering, token exclusion, cancellation, delegation, and submission/inspection against a real local bridge with a fake Codex runner.
 
 An optional read-only probe uses the installed DSH registry itself. From a DSH PowerShell session at the repository root:
 

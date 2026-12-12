@@ -12,6 +12,8 @@ const query = new URLSearchParams(location.search);
 let selectedTaskId = query.get('task') || '';
 let workerFilter = query.get('worker') || '';
 let selectedAgentIds = new Set();
+let selectedLeadAgentId = '';
+let selectedDelegateAgentIds = new Set();
 let agentSelectionInitialized = false;
 let dispatchResults = [];
 const dispatchRetries = new Map();
@@ -51,6 +53,15 @@ function button(text, action, id, className = 'ghost small') {
 function date(value) { return value ? new Date(value).toLocaleString() : '—'; }
 function taskField(task, key) { return task?.[key] ?? task?.engine?.[key]; }
 function turns(task) { return Number(taskField(task, 'conversationTurns')) || 0; }
+function newGroupId() {
+  try { if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID(); } catch {}
+  return `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+function boundedWindowCount(input) {
+  const value = Number(input.value || 1);
+  if (!Number.isInteger(value) || value < 1 || value > 12) throw new Error('窗口数必须是 1 到 12');
+  return value;
+}
 function turnLimit() { return Number(state.settings?.maxConversationTurns ?? state.settings?.sessionTurnLimit) || 90; }
 function continuationLabel(task) {
   const previousId = taskField(task, 'previousTaskId');
@@ -118,6 +129,22 @@ function taskOutput(task, count = 4) {
   const recent = (outputCache.get(task.id) || []).map(outputText).filter(Boolean).slice(-count).join('\n');
   return [output, recent && (!output || !recent.includes(String(output)) ? recent : '')].filter(Boolean).join('\n\n');
 }
+function orchestrationChildren(task) {
+  const orchestrationId = taskField(task, 'orchestrationId');
+  const parentWindowIds = new Set(state.tasks
+    .filter(item => (taskField(item, 'orchestrationId') || item.id) === orchestrationId && taskField(item, 'windowIndex') === taskField(task, 'windowIndex'))
+    .map(item => item.id));
+  const candidates = orchestrationId
+    ? state.tasks.filter(item => (taskField(item, 'orchestrationId') || item.id) === orchestrationId && parentWindowIds.has(taskField(item, 'parentTaskId')))
+    : state.tasks.filter(item => taskField(item, 'parentTaskId') === task.id);
+  const latest = new Map();
+  for (const item of candidates) {
+    const key = taskField(item, 'windowIndex') || item.id;
+    const current = latest.get(key);
+    if (!current || String(item.createdAt || '') >= String(current.createdAt || '')) latest.set(key, item);
+  }
+  return [...latest.values()].sort((a, b) => (taskField(a, 'windowIndex') || 999) - (taskField(b, 'windowIndex') || 999));
+}
 function visibleTasks() {
   if (selectedTaskId) return state.tasks.filter(task => task.id === selectedTaskId);
   return state.tasks.filter(task => !workerFilter || task.workerId === workerFilter).slice().reverse();
@@ -165,6 +192,24 @@ function renderAgents() {
     return label;
   });
   $('agent-picker').replaceChildren(...(choices.length ? choices : [element('span', 'hint', '未连接 Agent 配置。')]));
+  const enabledAgents = agents.filter(agent => agent.enabled !== false);
+  const selectedAgents = enabledAgents.filter(agent => selectedAgentIds.has(agent.id));
+  if (!selectedAgents.some(agent => agent.id === selectedLeadAgentId)) selectedLeadAgentId = selectedAgents[0]?.id || '';
+  const leadSelect = $('lead-agent');
+  const oldLead = leadSelect.value;
+  leadSelect.replaceChildren(...selectedAgents.map(agent => new Option(`${agent.name}（${agentKindNames[agent.kind] || agent.kind}）`, agent.id)));
+  leadSelect.value = selectedAgents.some(agent => agent.id === oldLead) ? oldLead : selectedLeadAgentId;
+  if (leadSelect.value) selectedLeadAgentId = leadSelect.value;
+  const delegatePicker = $('delegate-agent-picker');
+  if (delegatePicker) {
+    if (!selectedDelegateAgentIds.size && detailTaskId) selectedDelegateAgentIds = new Set([state.tasks.find(task => task.id === detailTaskId)?.agentId || selectedLeadAgentId].filter(Boolean));
+    delegatePicker.replaceChildren(...enabledAgents.map(agent => {
+      const label = element('label', `agent-choice ${agent.kind || ''}`);
+      const input = element('input'); input.type = 'checkbox'; input.value = agent.id; input.checked = selectedDelegateAgentIds.has(agent.id);
+      label.append(input, element('span', '', `${agent.name || agent.id} · ${agentKindNames[agent.kind] || agent.kind}`));
+      return label;
+    }));
+  }
   const nodes = agents.map(agent => {
     const node = element('article', `agent-card ${agent.enabled !== false ? 'active' : ''}`);
     const head = element('div', 'agent-card-head');
@@ -189,6 +234,8 @@ function ensureAgentSelection() {
   const enabledIds = state.agents.filter(agent => agent.enabled !== false).map(agent => agent.id);
   const initial = Array.isArray(saved) ? saved : ['codex-main', 'dsh-host'].filter(id => enabledIds.includes(id));
   selectedAgentIds = new Set(initial.filter(id => enabledIds.includes(id)));
+  const savedLead = (() => { try { return JSON.parse(storage.get(draftKey))?.leadAgentId; } catch { return ''; } })();
+  selectedLeadAgentId = savedLead && enabledIds.includes(savedLead) ? savedLead : selectedAgentIds.values().next().value || enabledIds[0] || '';
   if (!Array.isArray(saved) && selectedAgentIds.size === 0) selectedAgentIds = new Set(enabledIds);
   agentSelectionInitialized = true;
 }
@@ -198,7 +245,7 @@ function renderDispatchResults() {
   box.replaceChildren(...dispatchResults.map(result => {
     const row = element('div', `dispatch-result ${result.ok ? 'ok' : 'bad'}`);
     row.append(element('span', 'dispatch-agent', result.name), element('span', 'dispatch-outcome', result.ok ? `已提交 · ${result.task.id}` : result.error));
-    if (!result.ok && dispatchRetries.has(result.agentId)) row.append(button('重试此 Agent', 'retry-agent', result.agentId, 'ghost small'));
+    if (!result.ok && dispatchRetries.has(result.key || result.agentId)) row.append(button('重试窗口', 'retry-agent', result.key || result.agentId, 'ghost small'));
     return row;
   }));
 }
@@ -330,6 +377,7 @@ function taskCard(task) {
   if (Object.hasOwn(statusNames, task.status)) status.classList.add(task.status);
   head.append(title, status); node.append(head);
   node.append(element('div', 'task-agent', `${task.agentName || agentFor(task.agentId)?.name || agentKindNames[task.runnerKind || 'codex']} · ${agentKindNames[task.runnerKind || agentFor(task.agentId)?.kind || 'codex']} 后端`));
+  if (task.orchestrationId) node.append(element('div', 'task-meta orchestration-meta', `${task.orchestrationRole === 'leader' ? '主控窗口' : task.parentTaskId ? `子窗口 · 主控 ${task.parentTaskId.slice(0, 8)}` : '并行窗口'} · 窗口 ${task.windowIndex || '—'}`));
   node.append(element('div', 'task-meta', `${task.workerId || '—'} · ${task.isolation === 'shared' ? '共享目录' : '独立 worktree'} · ${date(task.createdAt)}`));
   const threadId = taskField(task, 'threadId') || task.result?.threadId;
   node.append(element('div', 'task-meta', `会话 ${threadId || '待建立'} · 轮次 ${turns(task)} / ${turnLimit()} · ${continuationLabel(task)}`));
@@ -365,6 +413,7 @@ function renderDetail() {
     $('followup-prompt').value = draft.prompt || '';
     $('fresh-session').checked = Boolean(draft.freshSession);
     $('continue-status').textContent = '';
+    selectedDelegateAgentIds = new Set([task.agentId || selectedLeadAgentId].filter(Boolean));
   }
   $('detail-title').textContent = task.title || '任务详情';
   $('detail-meta').textContent = `任务 ${task.id} · ${statusNames[task.status] || task.status}\n会话 ${taskField(task, 'threadId') || task.result?.threadId || '待建立'} · 轮次 ${turns(task)} / ${turnLimit()} · ${continuationLabel(task)}\n目录 ${task.executionCwd || task.cwd || '—'}`;
@@ -377,6 +426,27 @@ function renderDetail() {
   $('detail-links').replaceChildren(...links);
   $('detail-prompt').textContent = task.prompt || '';
   $('detail-output').textContent = [task.error, taskOutput(task, 40)].filter(Boolean).join('\n\n') || '暂时没有输出。';
+  const children = orchestrationChildren(task);
+  const groupId = task.orchestrationId || task.id;
+  const groupSize = state.tasks.filter(item => (item.orchestrationId || item.id) === groupId && !item.previousTaskId).length;
+  const remainingWindows = Math.max(0, 12 - groupSize);
+  $('delegation-title').textContent = `${task.agentName || agentFor(task.agentId)?.name || '此窗口'} · 指挥子窗口`;
+  $('delegation-context').textContent = `任务 ${task.id.slice(0, 8)} · 项目 ${task.cwd || '—'}；每个子窗口使用独立工作区，本组还可创建 ${remainingWindows} 个。`;
+  $('delegation-count').textContent = `${children.length} 个子窗口`;
+  $('delegate-window-count').max = String(Math.max(1, remainingWindows));
+  $('submit-delegation').disabled = remainingWindows === 0;
+  if (remainingWindows === 0) $('delegate-status').textContent = '本组已达到 12 个窗口上限。';
+  $('child-tasks').replaceChildren(...(children.length ? children.map(child => {
+    const row = element('div', 'child-task-row');
+    row.append(button(`${child.agentName || agentFor(child.agentId)?.name || child.runnerKind || 'Agent'} · ${child.title || child.id.slice(0, 8)}`, 'select-task', child.id, 'ghost small'));
+    row.append(element('span', `status ${child.status}`, statusNames[child.status] || child.status));
+    row.append(button('独立窗口', 'open-task', child.id, 'ghost small'));
+    const output = taskOutput(child, 2);
+    if (output) row.append(element('pre', 'task-output', output.slice(-1500)));
+    if (child.error) row.append(element('span', 'task-error', child.error));
+    return row;
+  }) : [element('p', 'hint', '尚无子窗口。写明子任务后即可从此窗口派发并跟踪结果。')]));
+  $('delegate-status').textContent ||= '';
   const canContinue = terminal.has(task.status);
   $('continue-form').hidden = !canContinue;
   $('continue-unavailable').hidden = canContinue;
@@ -421,7 +491,7 @@ async function onAction(event) {
   }
   if (action === 'retry-agent') {
     const retry = dispatchRetries.get(id); if (!retry) return;
-    dispatchRetries.delete(id); await dispatchOne(id, retry.payload, retry.name); return;
+    dispatchRetries.delete(id); await dispatchOne(retry.agentId || id, retry.payload, retry.name, retry.metadata || { key: id }); return;
   }
   if (action === 'compose-agent') {
     const agent = agentFor(id); if (!agent) return;
@@ -451,13 +521,15 @@ async function onAction(event) {
   finally { pendingActions.delete(key); scheduleRender(); }
 }
 function saveDraft() {
-  storage.set(draftKey, JSON.stringify({ title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, agentIds: [...selectedAgentIds], shared: $('shared').checked }));
+  storage.set(draftKey, JSON.stringify({ title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, agentIds: [...selectedAgentIds], windowCount: $('window-count').value || '1', leadAgentId: selectedLeadAgentId, shared: $('shared').checked }));
 }
 function restoreDraft() {
   try {
     const draft = JSON.parse(storage.get(draftKey)) || {};
     for (const id of ['title', 'cwd', 'prompt', 'model']) $(id).value = draft[id] || '';
     if (Array.isArray(draft.agentIds)) selectedAgentIds = new Set(draft.agentIds);
+    $('window-count').value = draft.windowCount || '1';
+    if (draft.leadAgentId) selectedLeadAgentId = draft.leadAgentId;
     $('shared').checked = Boolean(draft.shared);
     const worker = draft.worker || workerFilter;
     if (worker) { $('worker').append(new Option(worker, worker)); $('worker').value = worker; }
@@ -535,25 +607,33 @@ $('project-quickpick').onchange = () => {
   if ($('project-quickpick').value) $('cwd').value = $('project-quickpick').value;
   saveDraft();
 };
-async function dispatchOne(agentId, basePayload, name) {
-  const key = `dispatch:${agentId}`;
+async function dispatchOne(agentId, basePayload, name, metadata = {}) {
+  const key = metadata.key || `dispatch:${agentId}`;
   if (pendingActions.has(key)) return { ok: false, error: '正在提交' };
   pendingActions.add(key);
-  const payload = { ...basePayload, agentId, title: (basePayload.title ? `${basePayload.title} · ${name}` : name).slice(0, 100) };
-  dispatchResults = dispatchResults.filter(result => result.agentId !== agentId);
+  const label = metadata.windowIndex ? `${name} · 窗口 ${metadata.windowIndex}` : name;
+  const payload = {
+    ...basePayload, agentId,
+    title: (basePayload.title ? `${basePayload.title} · ${label}` : label).slice(0, 100),
+    orchestrationId: metadata.orchestrationId,
+    parentTaskId: metadata.parentTaskId || undefined,
+    orchestrationRole: metadata.role || 'worker',
+    windowIndex: metadata.windowIndex || 1,
+  };
+  dispatchResults = dispatchResults.filter(result => result.key !== key);
   try {
     const result = await api('/tasks', { method: 'POST', body: JSON.stringify(payload) });
     const task = result.task || result;
     if (!task?.id) throw new Error('服务未返回任务标识');
     state.tasks = [...state.tasks.filter(item => item.id !== task.id), task];
-    dispatchResults.push({ ok: true, agentId, name, task });
-    dispatchRetries.delete(agentId);
-    return { ok: true, task };
+    dispatchResults.push({ ok: true, agentId, name: label, key, task });
+    dispatchRetries.delete(key);
+    return { ok: true, task, key };
   } catch (error) {
     const confirmedRejection = error.status && error.status < 500;
-    dispatchResults.push({ ok: false, agentId, name, error: confirmedRejection ? error.message : `${error.message}；提交结果未确认，请先查看队列，避免重复提交` });
-    if (confirmedRejection) dispatchRetries.set(agentId, { payload: basePayload, name });
-    return { ok: false, error: error.message };
+    dispatchResults.push({ ok: false, agentId, name: label, key, error: confirmedRejection ? error.message : `${error.message}；提交结果未确认，请先查看队列，避免重复提交` });
+    if (confirmedRejection) dispatchRetries.set(key, { payload: basePayload, name, agentId, metadata });
+    return { ok: false, error: error.message, key };
   } finally { pendingActions.delete(key); renderDispatchResults(); }
 }
 $('task-form').addEventListener('input', saveDraft);
@@ -573,18 +653,69 @@ $('task-form').onsubmit = async event => {
   const agents = [...selectedAgentIds].map(agentFor).filter(agent => agent && agent.enabled !== false);
   if (!payload.prompt) { submitting = false; $('submit-task').disabled = false; $('form-status').textContent = '请输入任务指令。'; return; }
   if (!agents.length) { submitting = false; $('submit-task').disabled = false; $('form-status').textContent = '至少选择一个已启用 Agent。'; return; }
+  let windowCount;
+  try { windowCount = boundedWindowCount($('window-count')); }
+  catch (error) { submitting = false; $('submit-task').disabled = false; $('form-status').textContent = error.message; return; }
+  const lead = agents.find(agent => agent.id === selectedLeadAgentId) || agents[0];
   const originalTitle = $('title').value; const originalPrompt = $('prompt').value;
   try {
+    const orchestrationId = newGroupId();
+    const childAgents = agents.map(agent => agent.id);
+    const launchPrompt = windowCount > 1
+      ? `${payload.prompt}\n\n[Team launch plan]\nThe user requested ${windowCount} total windows, including you as leader. Before implementation, split the request into exactly ${windowCount - 1} distinct, non-overlapping child tasks. Use the coordination mechanism described below to create each child with a specific prompt; choose each child agent from these enabled IDs: ${childAgents.join(', ')}. Use your own task ID as the parent ID. Do not give children the full duplicate request. Then coordinate and integrate their results. Do not create more than ${windowCount - 1} children.`
+      : payload.prompt;
+    const leaderPayload = { ...payload, prompt: launchPrompt };
+    const leadKey = `${orchestrationId}:window:1`;
     dispatchResults = [];
-    const settled = await Promise.allSettled(agents.map(agent => dispatchOne(agent.id, payload, agent.name || agent.id)));
-    const results = settled.map(result => result.status === 'fulfilled' ? result.value : ({ ok: false, error: result.reason?.message || '提交失败' }));
-    const ok = results.filter(result => result.ok).length;
-    if (ok === agents.length && $('title').value === originalTitle) $('title').value = '';
-    if (ok === agents.length && $('prompt').value === originalPrompt) $('prompt').value = '';
-    saveDraft(); renderAgents(); $('form-status').textContent = `${ok} / ${agents.length} 个 Agent 已提交；下方显示逐项结果。`;
+    const leadResult = await dispatchOne(lead.id, leaderPayload, lead.name || lead.id, {
+      key: leadKey, orchestrationId, windowIndex: 1, role: 'leader',
+    });
+    if (!leadResult.ok) throw new Error('主控窗口创建失败。');
+    if ($('title').value === originalTitle) $('title').value = '';
+    if ($('prompt').value === originalPrompt) $('prompt').value = '';
+    saveDraft(); renderAgents(); $('form-status').textContent = `${lead.name} 主控窗口已提交；要求编队共 ${windowCount} 个窗口，主控会拆分并派发 ${windowCount - 1} 个不同子任务。`;
+    state.tasks = [...state.tasks.filter(item => item.id !== leadResult.task.id), leadResult.task];
+    selectTask(leadResult.task.id);
     await refresh();
   } catch (error) { $('form-status').textContent = submissionError(error); }
   finally { submitting = false; $('submit-task').disabled = false; }
+};
+$('lead-agent').onchange = () => { selectedLeadAgentId = $('lead-agent').value; saveDraft(); };
+$('delegate-agent-picker').addEventListener('change', event => {
+  const input = event.target;
+  if (!input?.value) return;
+  if (input.checked) selectedDelegateAgentIds.add(input.value); else selectedDelegateAgentIds.delete(input.value);
+});
+$('delegate-form').onsubmit = async event => {
+  event.preventDefault();
+  if ($('submit-delegation').disabled) return;
+  const parent = state.tasks.find(item => item.id === detailTaskId);
+  if (!parent) return;
+  const prompt = $('delegate-prompt').value.trim();
+  if (!prompt) { $('delegate-status').textContent = '请输入子任务内容。'; return; }
+  let windowCount;
+  try { windowCount = boundedWindowCount($('delegate-window-count')); }
+  catch (error) { $('delegate-status').textContent = error.message; return; }
+  const agents = [...selectedDelegateAgentIds].map(agentFor).filter(agent => agent && agent.enabled !== false);
+  if (!agents.length) { $('delegate-status').textContent = '至少选择一个已启用 Agent。'; return; }
+  const groupId = parent.orchestrationId || parent.id;
+  const currentGroupSize = state.tasks.filter(task => (task.orchestrationId || task.id) === groupId && !task.previousTaskId).length;
+  if (currentGroupSize + windowCount > 12) { $('delegate-status').textContent = `本组已有 ${currentGroupSize} 个窗口，最多还可新增 ${Math.max(0, 12 - currentGroupSize)} 个。`; return; }
+  const entries = Array.from({ length: windowCount }, (_, index) => agents[index % agents.length]);
+  const basePayload = { cwd: parent.cwd, prompt, title: `子任务 · ${parent.title || parent.id.slice(0, 8)}`, isolation: 'worktree' };
+  $('submit-delegation').disabled = true;
+  $('delegate-status').textContent = `正在向 ${entries.length} 个子窗口派发…`;
+  try {
+    const response = await api(`/tasks/${encodeURIComponent(parent.id)}/delegate`, { method: 'POST', body: JSON.stringify({ tasks: entries.map(agent => ({ ...basePayload, agentId: agent.id })) }) });
+    const results = Array.isArray(response.results) ? response.results : [];
+    for (const result of results) if (result.ok && result.task?.id) state.tasks = [...state.tasks.filter(item => item.id !== result.task.id), result.task];
+    const ok = results.filter(item => item.ok).length;
+    const errors = results.filter(item => !item.ok).map(item => item.error).filter(Boolean);
+    $('delegate-status').textContent = `${ok} / ${entries.length} 个子窗口已提交。${errors.length ? ` ${errors.join('；')}` : '可在子窗口列表查看状态和结果。'}`;
+    if (ok === entries.length) $('delegate-prompt').value = '';
+    await refresh();
+  } catch (error) { $('delegate-status').textContent = submissionError(error); }
+  finally { $('submit-delegation').disabled = currentGroupSize + entries.length >= 12; scheduleRender(); }
 };
 $('continue-form').onsubmit = async event => {
   event.preventDefault(); if (continuing) return;

@@ -7,15 +7,16 @@
 ## 能做什么
 
 - 本地 Web 控制台：提交、观察、取消和重试任务；多个窗口实时看到同一状态。
-- 图形化并行指挥台：默认同时选中 Codex 与 DSH Agent，一次提交会并行创建两条独立任务；每条任务保留自己的 worker、输出、会话和失败重试状态。
+- 图形化并行指挥台：默认同时选中 Codex 与 DSH Agent，一次提交创建所选主控；按编队总窗口数，主控把请求拆成不同子任务并派发给所选 Agent，避免重复执行同一整条指令。
 - Agent 管理：在控制台新增、编辑、启用/停用和删除 Agent 配置，可为每个 Agent 指定 Codex/DSH 通道、默认模型和 worker。
-- DSH Host bundle：注册 `araw_status`、`araw_submit`、`araw_task`、`araw_cancel`、`araw_retry`、`araw_continue` 六个 Agent 工具。
-- 固定数量工作槽位：默认 3 个，可在 1–16 之间设置；同一槽位一次执行一个任务。
+- DSH Host bundle：注册 `araw_status`、`araw_submit`、`araw_task`、`araw_delegate`、`araw_cancel`、`araw_retry`、`araw_continue` 七个 Agent 工具。
+- 固定数量工作槽位：图形启动器默认 12 个，可通过 `--workers` 在 1–16 之间设置；同一槽位一次执行一个任务。
 - 默认隔离：每个任务从干净 Git HEAD 建立独立 `araw/<task-id>` 分支和 worktree，避免互相覆盖。可在界面或工具参数显式选择共享目录；同一共享目录仍会串行执行。
 - 本地持久化：任务状态和最近事件写入用户目录，服务重启不会悄悄重放未完成任务，而会标记为“已中断”；用户可手动重试。
 - Codex JSONL 输出可实时查看；仅将完成态 agent message 作为任务结果。
 - 真正的会话续接：终态任务可继续同一个 Codex thread，保留项目、分支和 worktree。默认每个 thread 最多调用 90 次，之后生成交接提示并开启新 thread；也可随时手动交接。
 - 独立窗口：每个 worker/任务可打开单独窗口，窗口共享同一服务和实时状态。服务与任务数据独立于当前 DSH 聊天进程保存。
+- 多窗口编队：一次最多运行 12 个 Codex/DSH 任务窗口，指定一个主控任务，其余窗口由主控拆分任务后创建；主控详情可继续派发子窗口、查看状态、取消或续接。
 
 ## 环境要求
 
@@ -73,6 +74,8 @@ node .\src\cli.mjs cancel <task-id>
 node .\src\cli.mjs retry <task-id>
 node .\src\cli.mjs continue <task-id> --prompt "继续运行测试并修复失败项"
 node .\src\cli.mjs continue <task-id> --fresh-session --prompt "接手任务，完善文档"
+node .\src\cli.mjs children <task-id>
+node .\src\cli.mjs delegate <task-id> --agent dsh-host --prompt "独立审查边界情况"
 ```
 
 CLI 与服务的 `data-dir` 必须相同；默认是 `%USERPROFILE%\.all-running-by-a-work`。
@@ -95,7 +98,7 @@ CLI 与服务的 `data-dir` 必须相同；默认是 `%USERPROFILE%\.all-running
 - `retry` 会在同一任务/工作槽位重新执行指令；它不是 Codex 会话的对话式 resume，也不会回滚原工作区/worktree 中已经存在的改动。重试前请先检查状态。
 - `continue` 创建关联的新任务，继承原 worktree、分支和 worker；有 thread ID 时使用 Codex `exec resume`，达到 `--turn-limit` 或指定 `--fresh-session` 时开启新 thread。交接包含原始目标与最近结果，任务历史通过 `previousTaskId` / `rootTaskId` 可追踪。
 - 同一执行目录（包括复用的 worktree）中的任务会串行执行。不同 worktree 可同时执行。
-- DSH 会话达到自身轮次上限后，可在新 DSH 会话中调用 `araw_status` / `araw_task` 找回任务，再用 `araw_continue` 继续；服务重启后中断任务须明确重试或接续。当前聊天的隐藏上下文不会被复制，只会保留显式提交的任务和交接资料。
+- DSH 会话达到自身轮次上限后，可在新 DSH 会话中调用 `araw_status` / `araw_task` 找回任务，再用 `araw_continue` 继续；主控窗口可用 `araw_delegate` 创建并行 Codex/DSH 子窗口。服务重启后中断任务须明确重试或接续。当前聊天的隐藏上下文不会被复制，只会保留显式提交的任务和交接资料。
 
 ## 本地数据与安全
 

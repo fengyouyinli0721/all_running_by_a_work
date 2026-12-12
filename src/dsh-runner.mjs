@@ -50,10 +50,11 @@ function killProcessTree(child) {
 }
 
 /** Run the installed DSH headless profile and project its JSON stream into bridge events. */
-export async function runDsh({ cwd, prompt, signal, onEvent, threadId = null, dshCommand, spawnProcess = spawn }) {
+export async function runDsh({ cwd, prompt, signal, onEvent, threadId = null, dshCommand, spawnProcess = spawn, additionalDirectories = [] }) {
   const command = await resolveDshCommand(dshCommand);
   if (signal?.aborted) throw Object.assign(new Error('Process cancelled'), { code: 'CANCELLED', threadId });
   const args = [...command.prefix, '--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '--add-dir', cwd];
+  for (const directory of additionalDirectories) args.push('--add-dir', resolve(directory));
   if (threadId) args.push('--session-id', String(threadId));
   args.push('-');
   let child;

@@ -77,3 +77,21 @@ test('CLI rejects malformed or non-loopback discovery before making a request', 
     await assert.rejects(run(dataDir, 'status'), error => { assert.match(error.stderr, /Invalid bridge discovery/); return true; });
   }
 });
+
+test('CLI commander creates a child window and can inspect and continue it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'araw-cli-command-'));
+  const dataDir = join(root, 'data'); const cwd = join(root, 'project'); await mkdir(cwd);
+  const bridge = await startBridge({ dataDir, port: 0, runner: async ({ task, threadId }) => ({ result: { threadId: threadId || task.id, lastMessage: 'CHILD_OK' } }) });
+  t.after(async () => { await bridge.close(); await rm(root, { recursive: true, force: true }); });
+  const leader = await bridge.engine.createTask({ cwd, prompt: 'coordinate', isolation: 'shared' });
+  const delegated = await json(dataDir, 'delegate', leader.id, '--agent', 'dsh-host', '--prompt', 'inspect tests', '--shared');
+  assert.equal(delegated.results.length, 1); assert.equal(delegated.results[0].ok, true);
+  const child = delegated.results[0].task;
+  assert.equal(child.parentTaskId, leader.id); assert.equal(child.runnerKind, 'dsh');
+  await finish(bridge.engine, child.id);
+  const listed = await json(dataDir, 'children', leader.id);
+  assert.equal(listed.children[0].result.lastMessage, 'CHILD_OK');
+  const next = (await json(dataDir, 'continue', child.id, '--prompt', 'review again')).task;
+  const continued = await finish(bridge.engine, next.id);
+  assert.equal(continued.parentTaskId, leader.id); assert.equal(continued.threadId, child.id);
+});

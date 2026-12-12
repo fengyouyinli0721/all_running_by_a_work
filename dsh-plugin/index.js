@@ -57,7 +57,7 @@ async function callApi(config, path, { method = 'GET', body, signal } = {}) {
   let payload;
   try { payload = JSON.parse(new TextDecoder().decode(bytes)); }
   catch { throw new Error(`Bridge returned invalid JSON (HTTP ${response.status})`); }
-  if (!response.ok) throw new Error(typeof payload?.error === 'string' ? payload.error : `Bridge returned HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(typeof payload?.error === 'string' ? payload.error : `Bridge returned HTTP ${response.status}`), { status: response.status });
   return payload;
 }
 
@@ -78,7 +78,7 @@ function validateArgs(schema, args) {
     const spec = schema.properties[key];
     if (!spec) throw new Error(`Unknown argument: ${key}`);
     const value = args[key];
-    if (spec.type === 'integer' ? !Number.isSafeInteger(value) : typeof value !== spec.type) throw new Error(`${key} must be ${spec.type}`);
+    if (spec.type === 'integer' ? !Number.isSafeInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw new Error(`${key} must be ${spec.type}`);
     if (spec.enum && !spec.enum.includes(value)) throw new Error(`${key} must be one of ${spec.enum.join(', ')}`);
   }
   for (const key of schema.required) if (!Object.hasOwn(args, key)) throw new Error(`${key} is required`);
@@ -136,7 +136,35 @@ export function buildTaskTools(config = {}) {
         const id = encodeURIComponent(args.taskId);
         const task = await callApi(config, `/tasks/${id}`, exec);
         const events = await callApi(config, `/tasks/${id}/events?after=${args.after ?? 0}`, exec);
-        return { ok: true, task, events };
+        let children = [];
+        try { children = (await callApi(config, `/tasks/${id}/children`, exec)).children || []; }
+        catch (error) { if (error.status !== 404) throw error; }
+        return { ok: true, task, events, children };
+      },
+    },
+    {
+      name: 'araw_delegate',
+      description: 'Create 1-12 child agent windows under a parent task. Every child is linked to the parent orchestration and runs as an independent queued task; use araw_task to inspect results.',
+      parameters: parameters({
+        taskId,
+        tasks: { type: 'array', description: 'One to twelve child windows; each item needs prompt and agentId, and may include title, cwd, workerId, isolation.' },
+      }, ['taskId', 'tasks']),
+      async execute(args, exec) {
+        if (args.tasks.length < 1 || args.tasks.length > 12) throw new Error('tasks must contain 1-12 child windows');
+        const allowed = new Set(['prompt', 'title', 'cwd', 'workerId', 'isolation', 'agentId', 'model']);
+        for (const [index, item] of args.tasks.entries()) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error(`tasks[${index}] must be an object`);
+          for (const key of Object.keys(item)) if (!allowed.has(key)) throw new Error(`Unknown field in tasks[${index}]: ${key}`);
+          if (typeof item.prompt !== 'string' || !item.prompt.trim()) throw new Error(`tasks[${index}].prompt is required`);
+          if (typeof item.agentId !== 'string' || !item.agentId.trim()) throw new Error(`tasks[${index}].agentId is required`);
+          if (item.title !== undefined && (typeof item.title !== 'string' || item.title.length > 100)) throw new Error(`tasks[${index}].title must be at most 100 characters`);
+          if (item.cwd !== undefined && (typeof item.cwd !== 'string' || !isAbsolute(item.cwd.trim()))) throw new Error(`tasks[${index}].cwd must be an absolute project directory`);
+          if (item.isolation !== undefined && !['worktree', 'shared'].includes(item.isolation)) throw new Error(`tasks[${index}].isolation must be worktree or shared`);
+          if (item.workerId !== undefined && typeof item.workerId !== 'string') throw new Error(`tasks[${index}].workerId must be a string`);
+          if (item.model !== undefined && typeof item.model !== 'string') throw new Error(`tasks[${index}].model must be a string`);
+        }
+        const result = await callApi(config, `/tasks/${encodeURIComponent(args.taskId)}/delegate`, { ...exec, method: 'POST', body: { tasks: args.tasks } });
+        return { ok: true, ...result };
       },
     },
     {

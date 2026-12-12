@@ -21,12 +21,13 @@
         <label>最近项目<select id="project-quickpick"><option value="">选择最近使用的项目</option></select></label>
         <label>工作目录<input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"></label>
         <label>给所选 Agent 的指令<textarea id="prompt" name="prompt" required rows="7" maxlength="20000" placeholder="明确写出要完成、验证和交付的内容"></textarea></label>
-          <fieldset class="agent-picker-field"><legend>并发派发 Agent</legend><div id="agent-picker" class="agent-picker"></div><p class="hint">所选 Agent 会同时收到独立任务；工作槽位和模型使用各自配置。</p></fieldset>
+          <fieldset class="agent-picker-field"><legend>可用子窗口 Agent</legend><div id="agent-picker" class="agent-picker"></div><p class="hint">主控会把任务拆成不同子任务，再从这些 Agent 中挑选子窗口执行。</p></fieldset>
+          <div class="row window-controls"><label>编队窗口总数（1–12）<input id="window-count" type="number" min="1" max="12" value="2"></label><label>主控 Agent<select id="lead-agent"></select></label></div>
           <div id="dispatch-results" class="dispatch-results" role="status" aria-live="polite" hidden></div>
         <details class="advanced-options"><summary>高级设置</summary><div class="row"><label>指定槽位<select id="worker" name="worker"><option value="">自动分配</option></select></label><label>Codex 模型<input id="model" name="model" maxlength="100" placeholder="沿用 Agent 配置"></label></div>
         <label class="check"><input id="shared" type="checkbox"> 共享原目录（仅在任务不会同时改文件时使用）</label>
         <p class="hint">DSH 使用 headless profile 的模型配置；指定同一槽位或共享目录时按顺序执行。</p></details>
-        <button id="submit-task" class="primary" type="submit">发送给所选 Agent</button><span id="form-status" class="form-status" role="status"></span>
+        <button id="submit-task" class="primary" type="submit">创建主控并派发编队</button><span id="form-status" class="form-status" role="status"></span>
         <p class="hint">草稿保留在本窗口；提交后保留目录、槽位与模型。</p>
       </form>
       <section class="agent-panel" aria-labelledby="agent-title">
@@ -71,6 +72,16 @@
         <div id="detail-meta" class="task-meta"></div><div id="detail-links" class="task-actions"></div>
         <details><summary>查看本轮指令</summary><pre id="detail-prompt" class="task-output"></pre></details>
         <pre id="detail-output" class="task-output" tabindex="0"></pre>
+        <section class="delegation-panel" aria-labelledby="delegation-title">
+          <div class="panel-head"><div><h3 id="delegation-title">主控窗口 · 派发子任务</h3><p id="delegation-context" class="hint"></p></div><span id="delegation-count" class="tag"></span></div>
+          <div id="child-tasks" class="child-tasks"></div>
+          <form id="delegate-form">
+            <label>给子窗口的任务<textarea id="delegate-prompt" required maxlength="20000" rows="3" placeholder="例如：单独检查登录模块的边界情况并补测试"></textarea></label>
+            <div class="row"><label>新增窗口总数（1–12）<input id="delegate-window-count" type="number" min="1" max="12" value="1"></label><label>分派到 Agent</label></div>
+            <div id="delegate-agent-picker" class="agent-picker"></div>
+            <button id="submit-delegation" class="primary" type="submit">派发子窗口</button><span id="delegate-status" class="form-status" role="status"></span>
+          </form>
+        </section>
         <form id="continue-form" hidden>
           <label>下一轮指令<textarea id="followup-prompt" required maxlength="20000" rows="4" placeholder="补充要求，继续当前任务或交接给新会话"></textarea></label>
           <label class="check"><input id="fresh-session" type="checkbox"> 新会话交接</label>

@@ -134,3 +134,44 @@ test('task creation resolves enabled agent metadata and rejects unavailable work
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test('task API records leader and child-window relationships', async () => {
+  const dataDir = await temp(); const cwd = await temp();
+  const instance = await startBridge({ dataDir, port: 0, runner: async () => ({ result: { lastMessage: 'done' } }) });
+  const request = (body) => fetch(`${instance.info.url}/api/tasks`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    const lead = await request({ cwd, prompt: 'lead', isolation: 'shared', agentId: 'codex-main', orchestrationId: 'team-1', windowIndex: 1 }).then(r => r.json());
+    assert.equal(lead.orchestrationRole, 'leader');
+    const child = await request({ cwd, prompt: 'child', isolation: 'shared', agentId: 'dsh-host', parentTaskId: lead.id, windowIndex: 2 }).then(r => r.json());
+    assert.equal(child.parentTaskId, lead.id); assert.equal(child.orchestrationId, 'team-1'); assert.equal(child.orchestrationRole, 'worker');
+    const invalid = await request({ cwd, prompt: 'bad', isolation: 'shared', parentTaskId: 'missing' });
+    assert.equal(invalid.status, 404);
+    assert.equal((await request({ cwd, prompt: 'bad', isolation: 'shared', windowIndex: 13 })).status, 400);
+    const delegated = await fetch(`${instance.info.url}/api/tasks/${lead.id}/delegate`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ tasks: [
+      { prompt: 'child A', agentId: 'codex-main' },
+      { prompt: 'child B', agentId: 'dsh-host' },
+    ] }) });
+    assert.equal(delegated.status, 201);
+    const delegation = await delegated.json();
+    assert.equal(delegation.results.length, 2);
+    assert.ok(delegation.results.every(result => result.ok && result.task.parentTaskId === lead.id));
+    const children = await fetch(`${instance.info.url}/api/tasks/${lead.id}/children`, { headers: { Authorization: `Bearer ${instance.info.token}` } }).then(r => r.json());
+    assert.equal(children.children.length, 3);
+    assert.ok(children.children.every(child => child.orchestrationRole === 'worker'));
+    await waitFor(() => instance.engine.getTask(lead.id).status === 'succeeded' && instance.engine.getTask(child.id).status === 'succeeded');
+    const grandchild = await fetch(`${instance.info.url}/api/tasks/${child.id}/delegate`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ tasks: [{ prompt: 'grandchild task', agentId: 'codex-main' }] }) });
+    assert.equal(grandchild.status, 201);
+    const grandchildId = (await grandchild.json()).results[0].task.id;
+    const nextChild = await instance.engine.continueTask(child.id, { prompt: 'child next turn' });
+    const nextLead = await instance.engine.continueTask(lead.id, { prompt: 'review child windows' });
+    const resumedChildren = await fetch(`${instance.info.url}/api/tasks/${nextLead.id}/children`, { headers: { Authorization: `Bearer ${instance.info.token}` } }).then(r => r.json());
+    assert.equal(resumedChildren.children.length, 3);
+    assert.ok(resumedChildren.children.some(item => item.id === nextChild.id));
+    assert.ok(!resumedChildren.children.some(item => item.id === child.id));
+    assert.ok(!resumedChildren.children.some(item => item.id === grandchildId));
+    const childChildren = await fetch(`${instance.info.url}/api/tasks/${nextChild.id}/children`, { headers: { Authorization: `Bearer ${instance.info.token}` } }).then(r => r.json());
+    assert.deepEqual(childChildren.children.map(item => item.id), [grandchildId]);
+  } finally {
+    await instance.close(); await rm(dataDir, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true });
+  }
+});

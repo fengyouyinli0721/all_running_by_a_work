@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { defaultDataDir, positiveInteger } from '../src/config.mjs';
+import { openBrowser } from '../src/browser-open.mjs';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
@@ -49,8 +50,11 @@ async function probe(dataDir, timeout = 1500, fetchApi = fetch) {
 }
 
 async function openDashboard(dataDir) {
-  try { await execFileAsync(process.execPath, [cli, 'open', '--data-dir', dataDir], { cwd: root, windowsHide: true, timeout: 10000, maxBuffer: 64 * 1024 }); }
-  catch { throw new Error('服务已就绪，但浏览器未能打开。请运行 node src/cli.mjs open（自定义目录需加 --data-dir）。'); }
+  let bridge;
+  try { bridge = JSON.parse(await readFile(resolve(dataDir, 'bridge.json'), 'utf8')); }
+  catch { throw new Error('服务已就绪，但无法读取 bridge.json。'); }
+  try { await openBrowser(`${bridge.url}/#token=${bridge.token}`); }
+  catch { throw new Error('服务已就绪，但浏览器未能打开。请手动打开 http://127.0.0.1:43120 或运行 node src/cli.mjs open。'); }
 }
 
 /** Reuse or start the local bridge; return only public connection details. */
@@ -59,7 +63,7 @@ export async function launch(options = {}, dependencies = {}) {
   const dataDir = resolve(options.dataDir || defaultDataDir());
   const port = options.port ?? 43120;
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('port 必须是 0 到 65535 的整数');
-  const workers = positiveInteger(options.workers ?? 3, 'workers');
+  const workers = positiveInteger(options.workers ?? 12, 'workers');
   const spawnProcess = dependencies.spawnProcess || spawn;
   const openPage = dependencies.openDashboard || openDashboard;
   const fetchApi = dependencies.fetch || fetch;

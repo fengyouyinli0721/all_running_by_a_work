@@ -33,7 +33,7 @@ for (const definition of buildTaskTools({ dataDir: resolve('dsh-plugin/test/none
   assert.equal(rendered[0].type, 'text');
   assert.deepEqual(JSON.parse(rendered[0].text), result);
 }
-assert.equal(registry.size, 6);
+assert.equal(registry.size, 7);
 for (const dispose of disposers) dispose();
 assert.equal(registry.size, 0);
 console.log(JSON.stringify({ cli: cli.version, tools: toolsPackage.version, electron: process.versions.electron, node: process.versions.node, definitionsRegistered: disposers.length, schemasAndRenderedErrorsValidated: true }));

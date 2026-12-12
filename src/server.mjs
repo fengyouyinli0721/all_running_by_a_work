@@ -211,7 +211,7 @@ export async function startBridge(options = {}) {
         if (req.method === 'GET' && url.pathname === '/api/agents') return json(res, 200, { agents: cloneJson(agents) });
         if (req.method === 'GET' && url.pathname === '/api/status') {
           const state = snapshot();
-          const fields = ['id', 'cwd', 'executionCwd', 'workerId', 'agentId', 'agentName', 'runnerKind', 'status', 'isolation', 'threadId', 'conversationTurns', 'rootTaskId', 'previousTaskId', 'createdAt', 'finishedAt'];
+          const fields = ['id', 'cwd', 'executionCwd', 'workerId', 'agentId', 'agentName', 'runnerKind', 'orchestrationId', 'parentTaskId', 'orchestrationRole', 'windowIndex', 'status', 'isolation', 'threadId', 'conversationTurns', 'rootTaskId', 'previousTaskId', 'createdAt', 'finishedAt'];
           const tasks = state.tasks.slice(-100).reverse().map(task => ({ ...Object.fromEntries(fields.filter(key => task[key] !== undefined).map(key => [key, task[key]])), title: String(task.title || '').slice(0, 120) }));
           const counts = {};
           for (const task of state.tasks) counts[task.status] = (counts[task.status] || 0) + 1;
@@ -229,11 +229,12 @@ export async function startBridge(options = {}) {
         }
         if (req.method === 'POST' && url.pathname === '/api/tasks') {
           const input = await body(req);
-          const keys = ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId'];
+          const keys = ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId', 'orchestrationId', 'parentTaskId', 'orchestrationRole', 'windowIndex'];
           if (Object.keys(input).some(key => !keys.includes(key))) throw fail(400, 'Unknown task field');
-          for (const key of ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId']) {
+          for (const key of ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId', 'orchestrationId', 'parentTaskId', 'orchestrationRole']) {
             if (input[key] !== undefined && input[key] !== null && typeof input[key] !== 'string') throw fail(400, `${key} must be a string`);
           }
+          if (input.windowIndex !== undefined && !Number.isSafeInteger(input.windowIndex)) throw fail(400, 'windowIndex must be an integer');
           for (const [key, max] of [['prompt', 20000], ['title', 100], ['model', 100]]) {
             if (typeof input[key] === 'string' && input[key].length > max) throw fail(400, `${key} must be at most ${max} characters`);
           }
@@ -248,7 +249,86 @@ export async function startBridge(options = {}) {
             if (agent.kind === 'dsh') input.model = null;
             if (input.workerId !== undefined && !workerIds.includes(input.workerId)) throw fail(400, `Agent worker is not configured: ${input.workerId}`);
           }
+          if (input.parentTaskId) {
+            const parent = engine.getTask(input.parentTaskId);
+            if (!parent) throw fail(404, 'Parent task not found');
+            input.orchestrationId ??= parent.orchestrationId || parent.id;
+            input.orchestrationRole ??= 'worker';
+          }
+          if (input.orchestrationId) {
+            const group = engine.snapshot().tasks.filter(task => (task.orchestrationId || task.id) === input.orchestrationId && !task.previousTaskId);
+            if (group.length >= 12) throw fail(409, 'An orchestration may contain at most 12 windows');
+            if (input.windowIndex != null && group.some(task => task.windowIndex === input.windowIndex)) throw fail(409, 'windowIndex is already used in this orchestration');
+          }
           try { return json(res, 201, await engine.createTask(input)); } catch (error) { throw fail(400, error.message); }
+        }
+        const childrenMatch = /^\/api\/tasks\/([a-zA-Z0-9_-]+)\/children$/.exec(url.pathname);
+        if (req.method === 'GET' && childrenMatch) {
+          const parent = engine.getTask(childrenMatch[1]);
+          if (!parent) throw fail(404, 'Task not found');
+          const allTasks = engine.snapshot().tasks;
+          const orchestrationId = parent.orchestrationId || parent.id;
+          const parentWindowIds = new Set(allTasks
+            .filter(task => (task.orchestrationId || task.id) === orchestrationId && task.windowIndex === parent.windowIndex)
+            .map(task => task.id));
+          const candidates = parent.orchestrationId
+            ? allTasks.filter(task => (task.orchestrationId || task.id) === orchestrationId && parentWindowIds.has(task.parentTaskId))
+            : allTasks.filter(task => task.parentTaskId === parent.id);
+          const latestByWindow = new Map();
+          for (const task of candidates) {
+            const key = task.windowIndex || task.id;
+            const current = latestByWindow.get(key);
+            if (!current || String(task.createdAt || '') >= String(current.createdAt || '')) latestByWindow.set(key, task);
+          }
+          const children = [...latestByWindow.values()].sort((a, b) => (a.windowIndex || 999) - (b.windowIndex || 999)).map(task => ({
+            id: task.id, title: task.title, agentId: task.agentId, agentName: task.agentName, runnerKind: task.runnerKind,
+            orchestrationId: task.orchestrationId, parentTaskId: task.parentTaskId, orchestrationRole: task.orchestrationRole,
+            windowIndex: task.windowIndex, workerId: task.workerId, status: task.status, threadId: task.threadId,
+            conversationTurns: task.conversationTurns, createdAt: task.createdAt, finishedAt: task.finishedAt,
+            error: task.error, result: task.result,
+          }));
+          return json(res, 200, { parentTaskId: parent.id, orchestrationId, children });
+        }
+        const delegateMatch = /^\/api\/tasks\/([a-zA-Z0-9_-]+)\/delegate$/.exec(url.pathname);
+        if (delegateMatch && req.method === 'POST') {
+          const parent = engine.getTask(delegateMatch[1]);
+          if (!parent) throw fail(404, 'Parent task not found');
+          const input = await body(req);
+          if (Object.keys(input).some(key => key !== 'tasks') || !Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > 12) throw fail(400, 'tasks must contain 1-12 child tasks');
+          const orchestrationId = parent.orchestrationId || parent.id;
+          const existing = engine.snapshot().tasks.filter(task => (task.orchestrationId || task.id) === orchestrationId && !task.previousTaskId);
+          if (existing.length + input.tasks.length > 12) throw fail(409, 'An orchestration may contain at most 12 windows');
+          let nextIndex = Math.max(0, ...existing.map(task => task.windowIndex || 1)) + 1;
+          const prepared = input.tasks.map((item, offset) => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) throw fail(400, `tasks[${offset}] must be an object`);
+            const allowed = ['prompt', 'title', 'cwd', 'workerId', 'isolation', 'model', 'agentId'];
+            if (Object.keys(item).some(key => !allowed.includes(key))) throw fail(400, `Unknown field in tasks[${offset}]`);
+            for (const key of allowed) if (item[key] !== undefined && item[key] !== null && typeof item[key] !== 'string') throw fail(400, `tasks[${offset}].${key} must be a string`);
+            for (const [key, max] of [['prompt', 20000], ['title', 100], ['model', 100]]) if (typeof item[key] === 'string' && item[key].length > max) throw fail(400, `tasks[${offset}].${key} must be at most ${max} characters`);
+            if (typeof item.prompt !== 'string' || !item.prompt.trim()) throw fail(400, `tasks[${offset}].prompt is required`);
+            const child = {
+              prompt: item.prompt, title: item.title, cwd: item.cwd || parent.cwd,
+              workerId: item.workerId, isolation: item.isolation || 'worktree', model: item.model,
+              agentId: item.agentId, parentTaskId: parent.id, orchestrationId,
+              orchestrationRole: 'worker', windowIndex: nextIndex++,
+            };
+            if (child.agentId) {
+              const agent = findAgent(child.agentId);
+              if (!agent) throw fail(400, `Unknown agentId: ${child.agentId}`);
+              if (!agent.enabled) throw fail(409, `Agent is disabled: ${child.agentId}`);
+              child.runnerKind = agent.kind; child.agentName = agent.name;
+              if (child.model === undefined && agent.model !== null) child.model = agent.model;
+              if (child.workerId === undefined && agent.workerId !== null) child.workerId = agent.workerId;
+              if (agent.kind === 'dsh') child.model = null;
+              if (child.workerId && !workerIds.includes(child.workerId)) throw fail(400, `Agent worker is not configured: ${child.workerId}`);
+            }
+            return child;
+          });
+          const results = await Promise.all(prepared.map(async child => {
+            try { return { ok: true, task: await engine.createTask(child) }; }
+            catch (error) { return { ok: false, error: error.message }; }
+          }));
+          return json(res, results.some(result => result.ok) ? 201 : 400, { parentTaskId: parent.id, orchestrationId, results });
         }
         const agentMatch = /^\/api\/agents\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
         if (agentMatch && req.method === 'PATCH') {

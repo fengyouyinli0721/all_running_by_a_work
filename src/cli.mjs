@@ -2,9 +2,9 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
 import { defaultDataDir, positiveInteger } from './config.mjs';
 import { startBridge } from './server.mjs';
+import { openBrowser } from './browser-open.mjs';
 
 function usage() {
   console.log(`All running by a work
@@ -17,6 +17,8 @@ Commands:
   araw status [TASK_ID] [--data-dir PATH]
   araw cancel TASK_ID [--data-dir PATH]
   araw retry TASK_ID [--data-dir PATH]
+  araw children TASK_ID [--data-dir PATH]
+  araw delegate TASK_ID --agent AGENT_ID --prompt TEXT [--title TEXT] [--cwd PATH] [--shared]
   araw continue TASK_ID [--prompt TEXT] [--fresh-session] [--data-dir PATH]`);
 }
 function args(argv) {
@@ -53,17 +55,6 @@ async function callBridge(dataDir, path, options = {}) {
   return value;
 }
 function print(value) { console.log(JSON.stringify(value, null, 2)); }
-function openBrowser(url) {
-  let command, argv;
-  if (process.platform === 'win32') { command = 'rundll32.exe'; argv = ['url.dll,FileProtocolHandler', url]; }
-  else if (process.platform === 'darwin') { command = 'open'; argv = [url]; }
-  else { command = 'xdg-open'; argv = [url]; }
-  return new Promise((resolveOpen, reject) => {
-    const child = spawn(command, argv, { detached: true, stdio: 'ignore', windowsHide: true, shell: false });
-    child.once('error', reject);
-    child.once('spawn', () => { child.unref(); resolveOpen(); });
-  });
-}
 export async function main(argv = process.argv.slice(2)) {
   const a = args(argv);
   const dataDir = resolve(a['data-dir'] || defaultDataDir());
@@ -94,6 +85,14 @@ export async function main(argv = process.argv.slice(2)) {
   if (command === 'doctor') { print(await callBridge(dataDir, '/api/health')); return; }
   if (command === 'status') {
     print(a._[1] ? await callBridge(dataDir, `/api/tasks/${encodeURIComponent(a._[1])}`) : await callBridge(dataDir, '/api/state')); return;
+  }
+  if (command === 'children') {
+    if (!a._[1]) throw new Error('children requires TASK_ID');
+    print(await callBridge(dataDir, `/api/tasks/${encodeURIComponent(a._[1])}/children`)); return;
+  }
+  if (command === 'delegate') {
+    if (!a._[1] || !a.agent || !a.prompt) throw new Error('delegate requires TASK_ID, --agent and --prompt');
+    print(await callBridge(dataDir, `/api/tasks/${encodeURIComponent(a._[1])}/delegate`, { method: 'POST', body: JSON.stringify({ tasks: [{ agentId: a.agent, prompt: a.prompt, title: a.title, cwd: a.cwd, isolation: a.shared ? 'shared' : 'worktree' }] }) })); return;
   }
   if (['cancel', 'retry', 'continue'].includes(command)) {
     if (!a._[1]) throw new Error(`${command} requires TASK_ID`);

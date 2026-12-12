@@ -64,9 +64,26 @@ test('runner resumes the specified thread with literal argv and stdin prompt', a
     child.stdout.write(line({ type: 'turn.completed' }));
     child.emit('close', 0, null);
   });
-  const output = await run({ ...fake, cwd: 'some workspace', threadId: 'known-id', model: 'gpt-test' });
-  assert.deepEqual(fake.invocation.args, ['--prefix', 'exec', '--json', '--color', 'never', '--sandbox', 'workspace-write', '-C', 'some workspace', '--model', 'gpt-test', 'resume', 'known-id', '-']);
+  const output = await run({ ...fake, cwd: 'some workspace', threadId: 'known-id', model: 'gpt-test', coordinationDirectory: 'bridge tools' });
+  assert.deepEqual(fake.invocation.args, ['--prefix', '--ask-for-approval', 'never', '--config', 'approval_policy="never"', '--config', 'approvals_reviewer="auto_review"', 'exec', '--json', '--color', 'never', '--sandbox', 'workspace-write', '-C', 'some workspace', '--add-dir', 'bridge tools', '--model', 'gpt-test', 'resume', 'known-id', '-']);
   assert.equal(fake.invocation.options.shell, false); assert.equal(output.result.threadId, 'known-id');
+});
+
+test('runner clears inherited Codex app/session context and preserves user config', async () => {
+  const fake = fakeProcess(child => {
+    child.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'isolated' } }));
+    child.stdout.write(line({ type: 'turn.completed' })); child.emit('close', 0, null);
+  });
+  const output = await run({ ...fake, environment: {
+    PATH: 'path-value', CODEX_HOME: 'codex-home', CODEX_CLI_PATH: 'cli-setting',
+    CODEX_APP_RUNTIME_CLI_PATH: 'stale-runtime', CODEX_APP_TOOLS_PIPE_PATH: 'stale-pipe',
+    CODEX_SESSION_ID: 'parent-session', CODEX_THREAD_ID: 'parent-thread', CODEX_TOOL_CALL_ID: 'parent-tool',
+    CODEX_PERMISSION_PROFILE: 'profile-setting', CODEX_WINDOWS_REGISTERED_CORE: '1', CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY: 'app-package',
+  } });
+  assert.equal(output.result.lastMessage, 'isolated');
+  assert.deepEqual(fake.invocation.options.env, {
+    PATH: 'path-value', CODEX_HOME: 'codex-home', CODEX_CLI_PATH: 'cli-setting',
+  });
 });
 
 test('runner preserves thread metadata when Codex reports failure with exit zero', async () => {

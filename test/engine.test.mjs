@@ -185,6 +185,23 @@ test('stores the selected Agent runner metadata and passes it to the runner', as
   assert.equal(engine.getTask(task.id).agentName, 'DSH'); assert.equal(engine.getTask(task.id).runnerKind, 'dsh');
 });
 
+test('orchestration roots own a group and child windows inherit the group with explicit lineage', async t => {
+  const data = await temp(); const cwd = await temp();
+  const engine = new TaskEngine({ dataDir: data, runner: async ({ task }) => ({ result: { threadId: `${task.runnerKind}-${task.windowIndex}`, lastMessage: 'done' } }) });
+  await engine.init();
+  t.after(async () => { await engine.close(); await rm(data, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true }); });
+  const lead = await engine.createTask({ prompt: 'coordinate work', cwd, isolation: 'shared', windowIndex: 1 });
+  assert.equal(lead.orchestrationRole, 'leader'); assert.ok(lead.orchestrationId);
+  const child = await engine.createTask({ prompt: 'inspect tests', cwd, isolation: 'shared', parentTaskId: lead.id, orchestrationId: lead.orchestrationId, orchestrationRole: 'worker', windowIndex: 2 });
+  const other = await engine.createTask({ prompt: 'inspect docs', cwd, isolation: 'shared', parentTaskId: lead.id, windowIndex: 3 });
+  assert.equal(child.orchestrationId, lead.orchestrationId); assert.equal(other.orchestrationId, lead.orchestrationId);
+  assert.equal(child.parentTaskId, lead.id); assert.equal(other.parentTaskId, lead.id);
+  await waitFor(() => [lead, child, other].every(task => engine.getTask(task.id).status === 'succeeded'));
+  const saved = JSON.parse(await readFile(join(data, 'state.json'), 'utf8')).tasks;
+  assert.equal(saved.find(task => task.id === child.id).orchestrationRole, 'worker');
+  assert.equal(saved.find(task => task.id === other.id).windowIndex, 3);
+});
+
 test('cancelling a queued task does not abort an active task on its worker', async t => {
   let release; let signal;
   const { engine, cwd } = await continuationFixture(t, { runner: input => { signal = input.signal; return new Promise(resolve => { release = resolve; }); } });

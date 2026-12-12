@@ -13,7 +13,7 @@ const waitFor = async fn => {
   while (Date.now() < deadline) { const value = await fn(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 20)); }
   throw new Error('timed out');
 };
-const toolNames = ['araw_status', 'araw_submit', 'araw_task', 'araw_continue', 'araw_cancel', 'araw_retry'];
+const toolNames = ['araw_status', 'araw_submit', 'araw_task', 'araw_delegate', 'araw_continue', 'araw_cancel', 'araw_retry'];
 const toolsFor = dataDir => Object.fromEntries(buildTaskTools({ dataDir }).map(tool => [tool.name, tool]));
 const assertJson = value => assert.deepEqual(value, JSON.parse(JSON.stringify(value)));
 
@@ -55,7 +55,7 @@ test('bundle installation metadata exports both locales, detail document, icon, 
   assert.ok((await stat(resource('icon.svg'))).size < 256 * 1024);
 });
 
-test('registers all six tools through the declared service and disposes them', () => {
+test('registers all seven tools through the declared service and disposes them', () => {
   assert.deepEqual(inject, ['tools']);
   const registered = new Map(); let cleanup;
   const ctx = { tools: { register(def) {
@@ -119,11 +119,30 @@ test('raw tool arguments are validated before issuing requests', async () => {
     ['araw_task', { taskId: 'id', after: 1.5 }, /after must be integer/],
     ['araw_cancel', { taskId: 2 }, /taskId must be string/],
     ['araw_retry', {}, /taskId is required/],
+    ['araw_delegate', { taskId: 'lead', tasks: [] }, /tasks must contain 1-12/],
+    ['araw_delegate', { taskId: 'lead', tasks: [{ prompt: 'x', agentId: '' }] }, /agentId is required/],
   ];
   for (const [name, args, expected] of cases) {
     const value = await tools[name].execute(args);
     assert.equal(value.ok, false); assert.match(value.error, expected); assertJson(value);
   }
+});
+
+test('araw_delegate creates linked child windows and araw_task can inspect child receipts', async () => {
+  const children = [{ id: 'child-1', parentTaskId: 'lead-1', orchestrationRole: 'worker', status: 'queued' }];
+  const bridge = await mockBridge((req, res) => {
+    if (req.path.endsWith('/delegate')) return reply(res, { parentTaskId: 'lead-1', orchestrationId: 'team-1', results: [{ ok: true, task: children[0] }] }, 201);
+    if (req.path.endsWith('/children')) return reply(res, { children });
+    if (req.path.endsWith('/events?after=0')) return reply(res, []);
+    return reply(res, { id: 'lead-1', orchestrationId: 'team-1', orchestrationRole: 'leader' });
+  });
+  try {
+    const delegated = await bridge.tools.araw_delegate.execute({ taskId: 'lead-1', tasks: [{ prompt: 'inspect tests', agentId: 'codex-main' }] });
+    assert.equal(delegated.ok, true); assert.equal(delegated.results[0].task.parentTaskId, 'lead-1');
+    assert.deepEqual(bridge.requests[0].body, { tasks: [{ prompt: 'inspect tests', agentId: 'codex-main' }] });
+    const inspected = await bridge.tools.araw_task.execute({ taskId: 'lead-1' });
+    assert.deepEqual(inspected.children, children);
+  } finally { await bridge.close(); }
 });
 
 test('status output is lossless JSON and renders for Native and PTC calls', async () => {

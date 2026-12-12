@@ -64,6 +64,7 @@ function makeBackend(tasks = []) {
     nextTask: null,
     continueGate: null,
     agentFailures: new Set(),
+    taskCounter: 0,
   };
 }
 
@@ -116,10 +117,22 @@ function bootDashboard(backend, { search = '', hash = '#token=test-token', stora
       return response({ task: backend.nextTask });
     }
     if (path.endsWith('/cancel') || path.endsWith('/retry')) return response({});
+    if (path.endsWith('/delegate')) {
+      const parentId = path.split('/')[3];
+      const parent = backend.state.tasks.find(task => task.id === parentId);
+      const payload = JSON.parse(options.body || '{}');
+      const results = payload.tasks.map(item => {
+        if (backend.agentFailures.has(item.agentId)) return { ok: false, error: `Agent ${item.agentId} failed` };
+        const task = { ...item, id: `submitted-${++backend.taskCounter}`, status: 'queued', parentTaskId: parentId, orchestrationId: parent.orchestrationId || parentId, orchestrationRole: 'worker', windowIndex: (parent.windowIndex || 1) + backend.taskCounter };
+        backend.state.tasks.push(task); return { ok: true, task };
+      });
+      return response({ results });
+    }
     if (path === '/api/tasks') {
       const payload = JSON.parse(options.body || '{}');
       if (backend.agentFailures.has(payload.agentId)) return response({ error: `Agent ${payload.agentId} failed` }, false);
-      const task = { id: `submitted-${payload.agentId}`, status: 'queued', agentId: payload.agentId, prompt: payload.prompt, title: payload.title };
+      const task = { ...payload, id: `submitted-${++backend.taskCounter}`, status: 'queued' };
+      backend.state.tasks.push(task);
       return response(task);
     }
     throw new Error(`unexpected dashboard request: ${path}`);
@@ -282,19 +295,82 @@ test('continuation preserves edits made while the request is pending and sends t
   assert.equal(new URL(app.location.href).searchParams.get('task'), 'continued-task');
 });
 
-test('fans one command out to selected Codex and DSH agents and reports partial failure per agent', async t => {
+test('submits one selected leader and gives it a distinct-task plan for selected Codex and DSH agents', async t => {
   const backend = makeBackend([]);
-  backend.agentFailures.add('dsh-host');
   const app = bootDashboard(backend);
   t.after(() => app.dispose());
   await waitFor(() => app.nodes.get('agents').textContent.includes('Codex') && app.nodes.get('agents').textContent.includes('DSH'));
   app.nodes.get('cwd').value = 'C:\\projects\\demo';
   app.nodes.get('prompt').value = 'run the focused tests';
+  app.nodes.get('window-count').value = '2';
   await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
   const taskRequests = backend.requests.filter(request => request.path === '/api/tasks');
-  assert.equal(taskRequests.length, 2);
-  assert.deepEqual(taskRequests.map(request => JSON.parse(request.options.body).agentId).sort(), ['codex-main', 'dsh-host']);
-  assert.match(app.nodes.get('dispatch-results').textContent, /Codex/);
-  assert.match(app.nodes.get('dispatch-results').textContent, /Agent dsh-host failed/);
-  assert.match(app.nodes.get('form-status').textContent, /1 \/ 2/);
+  assert.equal(taskRequests.length, 1);
+  const leader = JSON.parse(taskRequests[0].options.body);
+  assert.equal(leader.agentId, 'codex-main');
+  assert.equal(leader.orchestrationRole, 'leader');
+  assert.match(leader.prompt, /2 total windows/);
+  assert.match(leader.prompt, /exactly 1 distinct/);
+  assert.match(leader.prompt, /codex-main, dsh-host/);
+  assert.match(app.nodes.get('form-status').textContent, /Codex 主控窗口已提交/);
+});
+
+test('creates the chosen DSH leader and asks it to dispatch a four-window team with distinct subtasks', async t => {
+  const backend = makeBackend([]);
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('lead-agent').options.length === 2);
+  app.nodes.get('cwd').value = 'C:\\projects\\multi';
+  app.nodes.get('prompt').value = 'work together on the project';
+  app.nodes.get('window-count').value = '4';
+  app.nodes.get('lead-agent').value = 'dsh-host';
+  app.nodes.get('lead-agent').onchange();
+  await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
+  const bodies = backend.requests.filter(request => request.path === '/api/tasks').map(request => JSON.parse(request.options.body));
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].agentId, 'dsh-host');
+  assert.equal(bodies[0].orchestrationRole, 'leader');
+  assert.equal(bodies[0].parentTaskId, undefined);
+  assert.equal(bodies[0].windowIndex, 1);
+  assert.match(bodies[0].prompt, /4 total windows/);
+  assert.match(bodies[0].prompt, /exactly 3 distinct/);
+  assert.match(bodies[0].prompt, /codex-main, dsh-host/);
+  assert.equal(new URL(app.location.href).searchParams.get('task'), 'submitted-1');
+  assert.match(app.nodes.get('form-status').textContent, /DSH 主控窗口已提交/);
+  assert.equal(app.nodes.get('delegation-count').textContent, '0 个子窗口');
+});
+
+test('a controller delegates multiple child windows, inherits its project and exposes child details', async t => {
+  const parent = { id: 'commander', status: 'running', title: 'Commander', cwd: 'C:\\projects\\parent', prompt: 'coordinate work', agentId: 'codex-main', orchestrationId: 'group-test', orchestrationRole: 'leader', windowIndex: 1 };
+  const backend = makeBackend([parent]);
+  const app = bootDashboard(backend, { search: '?task=commander' });
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('detail-title').textContent === 'Commander');
+  app.nodes.get('delegate-prompt').value = 'check the integration edge cases';
+  app.nodes.get('delegate-window-count').value = '2';
+  app.nodes.get('delegate-agent-picker').dispatch('change', { target: { value: 'dsh-host', checked: true } });
+  await app.nodes.get('delegate-form').onsubmit({ preventDefault() {} });
+  const request = backend.requests.find(request => request.path === '/api/tasks/commander/delegate');
+  assert.ok(request);
+  const body = JSON.parse(request.options.body);
+  assert.deepEqual(body.tasks.map(task => task.agentId), ['codex-main', 'dsh-host']);
+  assert.ok(body.tasks.every(task => task.cwd === parent.cwd && task.prompt === 'check the integration edge cases' && task.isolation === 'worktree'));
+  assert.match(app.nodes.get('delegate-status').textContent, /2 \/ 2/);
+  assert.equal(app.nodes.get('delegation-count').textContent, '2 个子窗口');
+  const child = backend.state.tasks.find(task => task.parentTaskId === parent.id);
+  app.click('select-task', child.id);
+  await app.flush();
+  assert.equal(new URL(app.location.href).searchParams.get('task'), child.id);
+  assert.match(app.nodes.get('detail-prompt').textContent, /integration edge cases/);
+});
+
+test('collapses continuation history to one current child per orchestration window', async t => {
+  const parent = { id: 'commander', status: 'running', title: 'Commander', cwd: 'C:\\projects\\parent', orchestrationId: 'group-test', orchestrationRole: 'leader', windowIndex: 1 };
+  const child = { id: 'child-1', status: 'succeeded', title: 'Check edge cases', cwd: parent.cwd, parentTaskId: parent.id, orchestrationId: 'group-test', orchestrationRole: 'worker', windowIndex: 2, createdAt: '2026-12-12T00:00:00.000Z' };
+  const continuation = { ...child, id: 'child-2', previousTaskId: child.id, status: 'running', createdAt: '2026-12-12T00:01:00.000Z' };
+  const app = bootDashboard(makeBackend([parent, child, continuation]), { search: '?task=commander' });
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('detail-title').textContent === 'Commander');
+  assert.equal(app.nodes.get('delegation-count').textContent, '1 个子窗口');
+  assert.match(app.nodes.get('child-tasks').textContent, /child-2|Check edge cases/);
 });

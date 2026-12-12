@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
 import { runDsh, resolveDshCommand } from './dsh-runner.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -120,10 +121,26 @@ function killProcessTree(child) {
 }
 
 /** Default process runner. It emits bounded JSONL output through onEvent. */
-export async function runCodex({ cwd, prompt, model, signal, onEvent, codexCommand, threadId = null, spawnProcess = spawn }) {
+const CODEX_HOST_CONTEXT_ENV = new Set([
+  'CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID',
+  'CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY', 'CODEX_SAGE_BACKFILL_TRACKER_TAB_REUSE',
+  'CODEX_WINDOWS_REGISTERED_CORE', 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY',
+  'CODEX_PERMISSION_PROFILE', 'CODEX_DESKTOP_MCP_BINDINGS', 'CODEX_MCP_PARENT_BINDING', 'CODEX_MCP_PARENT_PID',
+]);
+function codexChildEnvironment(environment = process.env) {
+  const childEnv = { ...environment };
+  for (const key of Object.keys(childEnv)) {
+    const normalized = key.toUpperCase();
+    if (normalized.startsWith('CODEX_APP_') || CODEX_HOST_CONTEXT_ENV.has(normalized)) delete childEnv[key];
+  }
+  return childEnv;
+}
+
+export async function runCodex({ cwd, prompt, model, signal, onEvent, codexCommand, threadId = null, spawnProcess = spawn, environment = process.env, coordinationDirectory }) {
   const command = await resolveCodexCommand(codexCommand);
   if (signal?.aborted) throw Object.assign(new Error('Process cancelled'), { code: 'CANCELLED', threadId });
-  const args = [...command.prefix, 'exec', '--json', '--color', 'never', '--sandbox', 'workspace-write', '-C', cwd];
+  const args = [...command.prefix, '--ask-for-approval', 'never', '--config', 'approval_policy="never"', '--config', 'approvals_reviewer="auto_review"', 'exec', '--json', '--color', 'never', '--sandbox', 'workspace-write', '-C', cwd];
+  if (coordinationDirectory) args.push('--add-dir', coordinationDirectory);
   if (model) args.push('--model', String(model));
   if (threadId) args.push('resume', String(threadId));
   args.push('-');
@@ -131,6 +148,7 @@ export async function runCodex({ cwd, prompt, model, signal, onEvent, codexComma
   try {
     child = spawnProcess(command.file, args, {
       cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
+      env: codexChildEnvironment(environment),
     });
   } catch (error) { throw Object.assign(asError(error), { threadId }); }
   let settled = false;
@@ -244,9 +262,19 @@ export class TaskEngine extends EventEmitter {
     this.maxConversationTurns = validateMaxConversationTurns(maxConversationTurns);
     this.codexCommand = codexCommand;
     this.dshCommand = dshCommand;
-    this.runner = runner || ((options) => options.task?.runnerKind === 'dsh'
-      ? runDsh({ ...options, dshCommand: this.dshCommand })
-      : runCodex({ ...options, codexCommand: this.codexCommand }));
+    this.runner = runner || ((options) => {
+      const cli = fileURLToPath(new URL('../agent-tools/coordination.mjs', import.meta.url));
+      const coordinationDirectory = dirname(cli);
+      const commands = `node "${cli}"`;
+      const scope = ` --data-dir "${this.dataDir}"`;
+      const coordination = options.task?.runnerKind === 'dsh'
+        ? `Delegate work with the DSH tool araw_delegate({taskId:"${options.task.id}",tasks:[{agentId:"codex-main",prompt:"Specific subtask"}]}). Use araw_task({taskId:"${options.task.id}"}) to inspect the children and their results. Select another enabled Agent ID for DSH. Do not use a shell or run local CLI commands.`
+        : `List child results: ${commands} children ${options.task.id}${scope}\nDelegate work: ${commands} delegate ${options.task.id} --agent codex-main --prompt "Specific subtask"${scope}\nUse --agent dsh-host for DSH. Inspect: ${commands} status TASK_ID${scope}\nContinue a finished child: ${commands} continue TASK_ID --prompt "Next instruction"${scope}\nCancel: ${commands} cancel TASK_ID${scope}`;
+      const prompt = `${options.prompt}\n\n[Local window coordination]\nYour task ID: ${options.task.id}. Group: ${options.task.orchestrationId || options.task.id}. Role: ${options.task.orchestrationRole || 'leader'}.\nYou may create and direct child Codex or DSH task windows using the coordination mechanism below. They run independently and return task IDs; the group has a limit of 12 independent windows.\n${coordination}\nNew children use the original source project in isolated worktrees; inspect their executionCwd before integrating changes. Do not claim they share your uncommitted edits.\nNever wait for a child while occupying its only available worker; delegate then finish this turn and review later if the queue cannot run it. Do not auto-merge child worktrees.\n[/Local window coordination]`;
+      return options.task?.runnerKind === 'dsh'
+        ? runDsh({ ...options, prompt, dshCommand: this.dshCommand, additionalDirectories: [coordinationDirectory] })
+        : runCodex({ ...options, prompt, codexCommand: this.codexCommand, coordinationDirectory });
+    });
     if (typeof this.runner !== 'function') throw new TypeError('runner must be a function');
     this.tasks = new Map();
     this.events = new Map();
@@ -363,7 +391,7 @@ export class TaskEngine extends EventEmitter {
     return { tasks: [...this.tasks.values()].map(clone), workers, settings: { maxConcurrency: this.maxConcurrency, maxConversationTurns: this.maxConversationTurns, codexCommand: commandDescription(this.codexCommand) } };
   }
 
-  async createTask({ prompt, cwd, title, workerId, isolation = 'worktree', model, agentId = null, agentName = null, runnerKind = 'codex' } = {}) {
+  async createTask({ prompt, cwd, title, workerId, isolation = 'worktree', model, agentId = null, agentName = null, runnerKind = 'codex', orchestrationId = null, parentTaskId = null, orchestrationRole, windowIndex = null } = {}) {
     this._assertOpen();
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
     if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt must be at most ${MAX_PROMPT_CHARS} characters`);
@@ -373,9 +401,21 @@ export class TaskEngine extends EventEmitter {
     if (typeof model === 'string' && model.length > MAX_MODEL_CHARS) throw new Error(`model must be at most ${MAX_MODEL_CHARS} characters`);
     if (!['codex', 'dsh'].includes(runnerKind)) throw new Error('runnerKind must be codex or dsh');
     if (runnerKind === 'dsh' && model) throw new Error('DSH uses its headless profile model; configure that model in DSH');
+    if (orchestrationId != null && (typeof orchestrationId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(orchestrationId))) throw new Error('orchestrationId must be 1-64 letters, numbers, _ or -');
+    if (parentTaskId != null && (typeof parentTaskId !== 'string' || !this.tasks.has(parentTaskId))) throw new Error('parentTaskId must reference an existing task');
+    if (windowIndex != null && (!Number.isSafeInteger(windowIndex) || windowIndex < 1 || windowIndex > 12)) throw new Error('windowIndex must be an integer from 1 to 12');
+    const parent = parentTaskId ? this.tasks.get(parentTaskId) : null;
+    const normalizedOrchestrationId = orchestrationId || parent?.orchestrationId || parent?.id || randomUUID();
+    const normalizedRole = orchestrationRole || (parentTaskId ? 'worker' : 'leader');
+    if (!['leader', 'worker'].includes(normalizedRole) || (parentTaskId && normalizedRole !== 'worker') || (!parentTaskId && normalizedRole !== 'leader')) throw new Error('orchestrationRole must be leader for root tasks and worker for child tasks');
+    if (parent && parent.orchestrationId && parent.orchestrationId !== normalizedOrchestrationId) throw new Error('Child task must use its parent orchestrationId');
     if (!VALID_ISOLATION.has(isolation)) throw new Error("isolation must be 'worktree' or 'shared'");
     const canonical = await canonicalDirectory(cwd);
     this._assertOpen();
+    const group = [...this.tasks.values()].filter(task => (task.orchestrationId || task.id) === normalizedOrchestrationId && !task.previousTaskId);
+    if (group.length >= 12) throw new Error('An orchestration may contain at most 12 windows');
+    if (windowIndex != null && group.some(task => task.windowIndex === windowIndex)) throw new Error('windowIndex is already used in this orchestration');
+    const assignedWindowIndex = windowIndex ?? (Math.max(0, ...group.map(task => task.windowIndex || 1)) + 1);
     const ids = workerIds(this.maxConcurrency);
     if (workerId != null && !ids.includes(workerId)) throw new Error(`workerId must be one of ${ids.join(', ')}`);
     const assigned = workerId || ids[this._nextWorker++ % ids.length];
@@ -385,6 +425,7 @@ export class TaskEngine extends EventEmitter {
       createdAt: now(), startedAt: null, finishedAt: null, result: null, error: null, exitCode: null,
       branch: null, baseCommit: null, threadId: null, conversationTurns: 0, previousTaskId: null, rootTaskId: null, originalPrompt: prompt,
       agentId, agentName, runnerKind,
+      orchestrationId: normalizedOrchestrationId, parentTaskId, orchestrationRole: normalizedRole, windowIndex: assignedWindowIndex,
     };
     task.rootTaskId = task.id;
     this.tasks.set(task.id, task);
