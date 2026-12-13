@@ -1,26 +1,26 @@
 # All running by a work — DSH bundle
 
-This Host bundle connects DSH to the local Codex queue. Install this directory through **Plugins → Add plugin** after starting the service under the same OS account. It adds seven Agent tools:
+This Host bundle connects DSH to the local multi-agent queue. Install this directory through **Plugins → Add plugin** after starting the service under the same OS account. It adds seven Agent tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `araw_status` | Latest 100 task summaries, total/state counts, workers, settings, and Codex readiness |
-| `araw_submit` | Submit a task with a required absolute `cwd`; Git worktree isolation is the default |
-| `araw_task` | Task, result, thread/lineage fields, and recent ordered events; optional `after` cursor |
-| `araw_delegate` | Create linked Codex or DSH child windows under a parent task |
-| `araw_continue` | Continue a finished task with a new prompt, or hand it off with `freshSession:true` |
+| `araw_status` | Latest 100 task summaries, total/state counts, workers, settings, and Codex/DSH/Claude Code readiness |
+| `araw_submit` | Submit to a selected Agent (including Claude Code) with an absolute `cwd`; Git worktree isolation is the default |
+| `araw_task` | Task, result, Agent session/lineage fields, and recent ordered events; optional `after` cursor |
+| `araw_delegate` | Create linked Codex, DSH, Claude Code, or configured Agent child windows |
+| `araw_continue` | Continue a finished Agent task with a new prompt, or hand it off with `freshSession:true` |
 | `araw_cancel` | Cancel a queued/running task and stop its active process tree |
 | `araw_retry` | Retry a failed, cancelled, or interrupted task with saved execution settings |
 
 ## Continue and hand off
 
-1. Submit `araw_submit({prompt:"Implement the change", cwd:"C:\\projects\\example"})`.
+1. Submit `araw_submit({prompt:"Implement the change", cwd:"C:\\projects\\example", agentId:"claude-code"})` to choose Claude Code, or omit `agentId` to use the service default.
 2. Inspect the returned task ID with `araw_task({taskId:"…"})` until the task finishes, and read its result/events.
-3. Call `araw_continue({taskId:"…", prompt:"Review the result and fix the remaining issue"})`. The default `freshSession:false` resumes the saved Codex thread.
+3. Call `araw_continue({taskId:"…", prompt:"Review the result and fix the remaining issue"})`. The default `freshSession:false` resumes the saved session for that Agent.
 4. Inspect the **new** returned task ID. Repeat continuation against the latest task in the conversation chain.
 5. For an explicit fresh-session handoff, call `araw_continue({taskId:"…", prompt:"Continue with the next stage", freshSession:true})`. The service prepares the handoff context and reuses saved execution settings.
 
-The status request uses `GET /api/status`: it returns at most the latest 100 summaries with `totalTasks`, `counts`, `workers`, `settings`, and `hasMore`. Summaries omit large prompts/results/errors. Use a known task ID with `araw_task` for older tasks; a complete history listing is not exposed by the status tool. `araw_delegate` creates linked Codex or DSH child windows under a parent task. Task/event HTTP bodies are streamed with a hard 16 MiB cap.
+The status request uses `GET /api/status`: it returns at most the latest 100 summaries with `totalTasks`, `counts`, `workers`, `settings`, and `hasMore`. Summaries omit large prompts/results/errors. Use a known task ID with `araw_task` for older tasks; a complete history listing is not exposed by the status tool. `araw_delegate` creates linked child windows for any enabled Agent ID in the service registry. Task/event HTTP bodies are streamed with a hard 16 MiB cap.
 
 The continuation request is `POST /api/tasks/:id/continue` with `{prompt,freshSession}`. The service returns `{task}`; the tool returns `{ok:true,task}` with no extra nesting. Task fields such as `threadId`, `conversationTurns`, `previousTaskId`, and `rootTaskId` pass through unchanged. Use `araw_status` to inspect the configured per-session turn limit (service default 90, configurable from 1 through 100). The service resumes an available thread below that limit; a missing thread, a reached limit, or `freshSession:true` creates a fresh-session handoff carrying the original goal, latest result/error, and current request. Conversation turns reset for the new session while task lineage is retained. Nonterminal tasks and other rejected requests return `{ok:false,error}` with the service message.
 
@@ -34,7 +34,7 @@ Before installation:
 
 - Start a service version that implements `GET /api/status` and the continuation endpoint with its `{task}` response.
 - Run the service and DSH as the same OS user. The service must write its local connection file into the default `~/.all-running-by-a-work/` directory, or configure this plugin's `dataDir` to match.
-- Have the Codex CLI available and authenticated for that account. `araw_status` reports readiness; installing this bundle does not start or install Codex or the service.
+- Have each Agent CLI you plan to use available and authenticated for that account. `araw_status` reports Codex, DSH, and Claude Code CLI readiness; installing this bundle does not start or install an Agent CLI or the service.
 - Keep DSH's `tools` service and an Agent tool executor enabled. This bundle declares `inject=['tools']`; it does not replace the Agent preset.
 - Supply the absolute project directory on every submit. DSH's tool execution context does not contain a `cwd`; the plugin does not infer a project from the Desktop process directory.
 
@@ -44,7 +44,7 @@ The manifest exports the bundle patch, English/Chinese metadata, and icon; its p
 
 The bundle reads its bearer token from local `bridge.json`, restricts the connection URL to loopback `127.0.0.1` HTTP, rejects redirects, and excludes connection credentials from its own results. `dataDir` is needed only for a nondefault connection location.
 
-The default task mode creates a separate Git worktree from a clean source `HEAD`; worktree changes are not automatically merged. Explicit `isolation:"shared"` operates in the original directory. Continuation inherits the saved project/execution settings, so inspect the resulting task's `executionCwd`, branch, and lineage when collecting changes. Codex runs with its normal local authentication/configuration and the service's `workspace-write` sandbox.
+The default task mode creates a separate Git worktree from a clean source `HEAD`; worktree changes are not automatically merged. Explicit `isolation:"shared"` operates in the original directory. Continuation inherits the saved project/execution settings, so inspect the resulting task's `executionCwd`, branch, and lineage when collecting changes. Each selected Agent uses its normal local authentication/configuration and runner settings.
 
 ## Tests and installed-source evidence
 

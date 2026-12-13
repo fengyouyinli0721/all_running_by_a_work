@@ -65,6 +65,10 @@ function makeBackend(tasks = []) {
     continueGate: null,
     agentFailures: new Set(),
     taskCounter: 0,
+    directoryChoice: null,
+    directoryError: null,
+    directoryGate: null,
+    signalTimeouts: [],
   };
 }
 
@@ -108,8 +112,18 @@ function bootDashboard(backend, { search = '', hash = '#token=test-token', stora
       return { ok: true, status: 200, body: stream };
     }
     if (path === '/api/state') return response(structuredClone(backend.state));
+    if (path === '/api/agents' && options.method === 'POST') {
+      const agent = { id: `agent-${backend.taskCounter + 1}`, ...JSON.parse(options.body) };
+      backend.state.agents.push(agent);
+      return response(agent);
+    }
     if (path === '/api/agents') return response({ agents: structuredClone(backend.state.agents) });
-    if (path === '/api/health') return response({ codexAvailable: true, codexVersion: 'test', authConfigured: true });
+    if (path === '/api/health') return response({ codexAvailable: true, codexVersion: 'test', authConfigured: true, dshAvailable: true, claudeAvailable: true, claudeVersion: 'test' });
+    if (path === '/api/browse-directory') {
+      if (backend.directoryGate) return backend.directoryGate;
+      if (backend.directoryError) return response({ error: backend.directoryError }, false);
+      return response(backend.directoryChoice ? { path: backend.directoryChoice, cancelled: false } : { path: null, cancelled: true });
+    }
     if (/\/events\?/.test(path)) return response([]);
     if (path.endsWith('/continue') && backend.continueGate) return backend.continueGate;
     if (path.endsWith('/continue')) {
@@ -139,7 +153,7 @@ function bootDashboard(backend, { search = '', hash = '#token=test-token', stora
   };
   const context = {
     document, window, location, history, sessionStorage, fetch,
-    URL, URLSearchParams, Option: FakeOption, AbortSignal, AbortController,
+    URL, URLSearchParams, Option: FakeOption, AbortSignal: { timeout(ms) { backend.signalTimeouts.push(ms); return AbortSignal.timeout(ms); } }, AbortController,
     TextDecoder, TextEncoder, ReadableStream, structuredClone,
     navigator: { clipboard: { writeText: async () => {} } },
     requestAnimationFrame(callback) { callback(); return 1; },
@@ -373,4 +387,93 @@ test('collapses continuation history to one current child per orchestration wind
   await waitFor(() => app.nodes.get('detail-title').textContent === 'Commander');
   assert.equal(app.nodes.get('delegation-count').textContent, '1 个子窗口');
   assert.match(app.nodes.get('child-tasks').textContent, /child-2|Check edge cases/);
+});
+
+test('shows Claude Code as a selectable leader and routes tasks to its backend', async t => {
+  const backend = makeBackend([]);
+  backend.state.agents.push({ id: 'claude-code', name: 'Claude Code', kind: 'claude', description: 'Claude CLI worker', model: null, workerId: null, enabled: true });
+  const storageData = new Map([['araw.draft', JSON.stringify({ agentIds: ['claude-code'], leadAgentId: 'claude-code' })]]);
+  const app = bootDashboard(backend, { storageData });
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('lead-agent').options.length === 1 && app.nodes.get('claude-health').textContent.includes('Claude Code test'));
+  assert.equal(app.nodes.get('lead-agent').value, 'claude-code');
+  assert.match(app.nodes.get('agents').textContent, /Claude Code/);
+  app.nodes.get('cwd').value = 'C:\\projects\\claude';
+  app.nodes.get('prompt').value = 'review the API change';
+  app.nodes.get('window-count').value = '1';
+  await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
+  const request = backend.requests.find(item => item.path === '/api/tasks');
+  assert.ok(request);
+  const payload = JSON.parse(request.options.body);
+  assert.equal(payload.agentId, 'claude-code');
+  assert.equal(payload.orchestrationRole, 'leader');
+  assert.equal(payload.cwd, 'C:\\projects\\claude');
+});
+
+test('adds a Claude Code agent through the channel picker and allows its model setting', async t => {
+  const backend = makeBackend([]);
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('agents').textContent.includes('Codex'));
+  app.nodes.get('add-agent').onclick();
+  app.nodes.get('agent-name').value = 'Claude Reviewer';
+  app.nodes.get('agent-channel').value = 'claude';
+  app.nodes.get('agent-channel').onchange();
+  assert.equal(app.nodes.get('agent-model').disabled, false);
+  app.nodes.get('agent-model').value = 'claude-sonnet-configured';
+  await app.nodes.get('agent-form').onsubmit({ preventDefault() {} });
+  assert.ok(backend.state.agents.some(agent => agent.kind === 'claude' && agent.name === 'Claude Reviewer' && agent.model === 'claude-sonnet-configured'));
+  assert.match(app.nodes.get('agents').textContent, /Claude Reviewer/);
+});
+
+test('directory picker accepts a selected folder and saves it in this window draft', async t => {
+  const backend = makeBackend([]);
+  backend.directoryChoice = 'C:\\Users\\me\\selected project';
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('health').textContent.includes('实时已连接'));
+  app.nodes.get('cwd').value = 'C:\\Users\\me\\old project';
+  await app.nodes.get('browse-directory').onclick();
+  const request = backend.requests.find(item => item.path === '/api/browse-directory');
+  assert.ok(request);
+  assert.deepEqual(JSON.parse(request.options.body), { initialDirectory: 'C:\\Users\\me\\old project' });
+  assert.ok(request.options.signal instanceof AbortSignal);
+  assert.ok(backend.signalTimeouts.includes(10 * 60 * 1000));
+  assert.equal(app.nodes.get('browse-directory').disabled, false);
+  assert.equal(app.nodes.get('cwd').value, backend.directoryChoice);
+  assert.match(app.nodes.get('directory-status').textContent, /已选择/);
+  assert.equal(JSON.parse(app.storageData.get('araw.draft')).cwd, backend.directoryChoice);
+});
+
+test('directory picker cancellation and errors keep the prior working directory', async t => {
+  const backend = makeBackend([]);
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('health').textContent.includes('实时已连接'));
+  app.nodes.get('cwd').value = 'C:\\Users\\me\\keep this';
+  await app.nodes.get('browse-directory').onclick();
+  assert.equal(app.nodes.get('cwd').value, 'C:\\Users\\me\\keep this');
+  assert.match(app.nodes.get('directory-status').textContent, /已取消/);
+  backend.directoryError = 'PowerShell is unavailable';
+  await app.nodes.get('browse-directory').onclick();
+  assert.equal(app.nodes.get('cwd').value, 'C:\\Users\\me\\keep this');
+  assert.match(app.nodes.get('directory-status').textContent, /PowerShell is unavailable/);
+  assert.match(app.nodes.get('directory-status').textContent, /原工作目录已保留/);
+});
+
+test('directory picker cannot open a second native dialog while a selection is pending', async t => {
+  const backend = makeBackend([]);
+  let resolvePicker;
+  backend.directoryGate = new Promise(resolve => { resolvePicker = resolve; });
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('health').textContent.includes('实时已连接'));
+  const firstSelection = app.nodes.get('browse-directory').onclick();
+  assert.equal(app.nodes.get('browse-directory').disabled, true);
+  await app.nodes.get('browse-directory').onclick();
+  assert.equal(backend.requests.filter(item => item.path === '/api/browse-directory').length, 1);
+  resolvePicker(response({ path: 'C:\\selected once', cancelled: false }));
+  await firstSelection;
+  assert.equal(app.nodes.get('browse-directory').disabled, false);
+  assert.equal(app.nodes.get('cwd').value, 'C:\\selected once');
 });

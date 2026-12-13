@@ -1,10 +1,11 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, writeFile, open, unlink, rename } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, open, unlink, rename, stat, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TaskEngine } from './engine.mjs';
 import { defaultDataDir } from './config.mjs';
+import { chooseDirectory } from './directory-picker.mjs';
 
 const webRoot = fileURLToPath(new URL('../web/', import.meta.url));
 const assets = new Map([
@@ -18,11 +19,13 @@ function json(res, status, value) {
   res.end(JSON.stringify(value));
 }
 function fail(statusCode, message) { return Object.assign(new Error(message), { statusCode }); }
-const AGENT_KINDS = new Set(['codex', 'dsh']);
+const AGENT_KINDS = new Set(['codex', 'dsh', 'claude']);
+const BRIDGE_FEATURES = Object.freeze(['claude-code', 'directory-picker']);
 const AGENT_FIELDS = new Set(['id', 'name', 'kind', 'description', 'model', 'workerId', 'enabled']);
 const DEFAULT_AGENTS = Object.freeze([
   { id: 'codex-main', name: 'Codex', kind: 'codex', description: 'Codex CLI worker', model: null, workerId: null, enabled: true },
   { id: 'dsh-host', name: 'DSH', kind: 'dsh', description: 'DSH headless Agent', model: null, workerId: null, enabled: true },
+  { id: 'claude-code', name: 'Claude Code', kind: 'claude', description: 'Claude Code CLI worker', model: null, workerId: null, enabled: true },
 ]);
 function cloneJson(value) { return JSON.parse(JSON.stringify(value)); }
 function validateAgent(input, { partial = false, workerIds = [] } = {}) {
@@ -33,7 +36,7 @@ function validateAgent(input, { partial = false, workerIds = [] } = {}) {
   for (const key of required) if (input[key] === undefined) throw fail(400, `${key} is required`);
   if (input.id !== undefined && (typeof input.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(input.id))) throw fail(400, 'id must contain 1-64 letters, numbers, _ or -');
   if (input.name !== undefined && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 100)) throw fail(400, 'name must be a nonempty string of at most 100 characters');
-  if (input.kind !== undefined && (typeof input.kind !== 'string' || !AGENT_KINDS.has(input.kind))) throw fail(400, 'kind must be codex or dsh');
+  if (input.kind !== undefined && (typeof input.kind !== 'string' || !AGENT_KINDS.has(input.kind))) throw fail(400, 'kind must be codex, dsh or claude');
   if (input.description !== undefined && (typeof input.description !== 'string' || input.description.length > 500)) throw fail(400, 'description must be a string of at most 500 characters');
   if (input.model !== undefined && input.model !== null && (typeof input.model !== 'string' || input.model.length > 100)) throw fail(400, 'model must be null or a string of at most 100 characters');
   if (input.workerId !== undefined && input.workerId !== null && (typeof input.workerId !== 'string' || !workerIds.includes(input.workerId))) throw fail(400, `workerId must be null or one of ${workerIds.join(', ')}`);
@@ -45,12 +48,14 @@ async function loadAgents(dataDir, workerIds = []) {
     const parsed = JSON.parse(await readFile(resolve(dataDir, 'agents.json'), 'utf8'));
     if (!Array.isArray(parsed)) throw new Error('agents.json must contain an array');
     const seen = new Set();
-    return parsed.map(agent => {
+    const loaded = parsed.map(agent => {
       const value = validateAgent(agent, { workerIds });
       if (!value.id || seen.has(value.id)) throw new Error('agents.json contains a missing or duplicate agent id');
       seen.add(value.id);
       return { id: value.id, name: value.name.trim(), kind: value.kind, description: value.description || '', model: value.model ?? null, workerId: value.workerId ?? null, enabled: value.enabled ?? true };
     });
+    if (!seen.has('claude-code')) loaded.push(cloneJson(DEFAULT_AGENTS.find(agent => agent.id === 'claude-code')));
+    return loaded;
   } catch (error) {
     if (error.code === 'ENOENT') return cloneJson(DEFAULT_AGENTS);
     if (error.statusCode) throw error;
@@ -127,7 +132,7 @@ export async function startBridge(options = {}) {
   const port = options.port ?? 43120;
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const engine = options.engine || new TaskEngine({ dataDir, maxConcurrency: options.maxConcurrency ?? 3, maxConversationTurns: options.maxConversationTurns ?? 90, codexCommand: options.codexCommand, dshCommand: options.dshCommand, runner: options.runner });
+  const engine = options.engine || new TaskEngine({ dataDir, maxConcurrency: options.maxConcurrency ?? 3, maxConversationTurns: options.maxConversationTurns ?? 90, codexCommand: options.codexCommand, dshCommand: options.dshCommand, claudeCommand: options.claudeCommand, runner: options.runner });
   const unlock = await lockDirectory(dataDir);
   const peers = new Set();
   let server, heartbeat, info;
@@ -208,7 +213,7 @@ export async function startBridge(options = {}) {
           && sameToken(url.searchParams.get('token'), token);
         if (!bearerAuthorized && !eventSourceAuthorized) throw fail(401, 'Open the dashboard through araw open, or supply a bearer token');
         if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, snapshot());
-        if (req.method === 'GET' && url.pathname === '/api/agents') return json(res, 200, { agents: cloneJson(agents) });
+        if (req.method === 'GET' && url.pathname === '/api/agents') return json(res, 200, { agents: cloneJson(agents), features: [...BRIDGE_FEATURES] });
         if (req.method === 'GET' && url.pathname === '/api/status') {
           const state = snapshot();
           const fields = ['id', 'cwd', 'executionCwd', 'workerId', 'agentId', 'agentName', 'runnerKind', 'orchestrationId', 'parentTaskId', 'orchestrationRole', 'windowIndex', 'status', 'isolation', 'threadId', 'conversationTurns', 'rootTaskId', 'previousTaskId', 'createdAt', 'finishedAt'];
@@ -219,7 +224,18 @@ export async function startBridge(options = {}) {
         }
         if (req.method === 'GET' && url.pathname === '/api/health') {
           const health = engine.getHealth ? await engine.getHealth() : {};
-          return json(res, 200, { ...health, service: 'all-running-by-a-work', version: '0.3.0', pid: process.pid, dataDir, url: info.url, maxConcurrency: engine.maxConcurrency, maxConversationTurns: engine.maxConversationTurns });
+          return json(res, 200, { ...health, service: 'all-running-by-a-work', version: '0.4.0', pid: process.pid, dataDir, url: info.url, maxConcurrency: engine.maxConcurrency, maxConversationTurns: engine.maxConversationTurns });
+        }
+        if (req.method === 'POST' && url.pathname === '/api/browse-directory') {
+          const input = await body(req);
+          if (Object.keys(input).some(key => key !== 'initialDirectory')) throw fail(400, 'Unknown directory-picker field');
+          if (input.initialDirectory !== undefined && input.initialDirectory !== null && (typeof input.initialDirectory !== 'string' || input.initialDirectory.length > 4096)) throw fail(400, 'initialDirectory must be a path string of at most 4096 characters');
+          const selected = await (options.chooseDirectory || chooseDirectory)({ initialDirectory: input.initialDirectory || '' });
+          if (!selected) return json(res, 200, { path: null, cancelled: true });
+          const selectedPath = resolve(selected);
+          const directoryInfo = await stat(selectedPath).catch(() => null);
+          if (!directoryInfo?.isDirectory()) throw fail(400, 'Selected path is not a directory');
+          return json(res, 200, { path: resolve(await realpath(selectedPath)), cancelled: false });
         }
         if (req.method === 'GET' && url.pathname === '/api/events') {
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });

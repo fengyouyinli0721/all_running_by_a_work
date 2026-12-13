@@ -110,6 +110,8 @@ test('raw tool arguments are validated before issuing requests', async () => {
     ['araw_submit', { prompt: 'do it', cwd: 'relative' }, /absolute project directory/],
     ['araw_submit', { prompt: '  ', cwd: tmpdir() }, /prompt must not be empty/],
     ['araw_submit', { prompt: 'do it', cwd: tmpdir(), isolation: 'other' }, /isolation must be one of/],
+    ['araw_submit', { prompt: 'do it', cwd: tmpdir(), agentId: 42 }, /agentId must be string/],
+    ['araw_submit', { prompt: 'do it', cwd: tmpdir(), agentId: ' ' }, /agentId must not be empty/],
     ['araw_continue', { taskId: 'id', prompt: '' }, /prompt must not be empty/],
     ['araw_continue', { taskId: 'id', prompt: 'x'.repeat(20001) }, /at most 20000/],
     ['araw_continue', { taskId: 'id', prompt: 'next', freshSession: 'true' }, /freshSession must be boolean/],
@@ -167,6 +169,18 @@ test('task IDs are encoded and cancel/retry retain their task response shape', a
       assert.equal(bridge.requests.at(-1).path, `/api/tasks/a%2Fb%3Fc/${action}`);
       assert.deepEqual(bridge.requests.at(-1).body, {});
     }
+  } finally { await bridge.close(); }
+});
+
+test('araw_submit routes a task to the selected Claude Code Agent', async () => {
+  const task = { id: 'claude-task', agentId: 'claude-code', runnerKind: 'claude', status: 'queued' };
+  const bridge = await mockBridge((request, res) => reply(res, task, 201));
+  try {
+    const submitted = await bridge.tools.araw_submit.execute({ prompt: 'Review this project', cwd: tmpdir(), agentId: 'claude-code' });
+    assert.deepEqual(bridge.requests[0].body, {
+      prompt: 'Review this project', cwd: tmpdir(), isolation: 'worktree', agentId: 'claude-code',
+    });
+    assert.deepEqual(submitted, { ok: true, task });
   } finally { await bridge.close(); }
 });
 
@@ -249,23 +263,28 @@ test('real bridge resumes threads, rolls over at its turn limit, and performs ex
   } finally { await bridge.close(); await rm(dataDir, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true }); }
 });
 
-test('DSH tools submit and inspect real bridge tasks without returning the token', async () => {
+test('DSH tools submit to a selected Claude Code Agent and inspect its task without exposing the token', async () => {
   const dataDir = await temp(); const cwd = await temp();
-  const bridge = await startBridge({ dataDir, port: 0, maxConcurrency: 1, runner: async ({ onEvent }) => {
-    onEvent({ type: 'output', stream: 'stdout', value: { type: 'item.completed', item: { type: 'agent_message', text: 'done from codex' } } });
-    return { result: { lastMessage: 'done from codex' } };
+  let runnerKind;
+  const bridge = await startBridge({ dataDir, port: 0, maxConcurrency: 1, runner: async ({ onEvent, task }) => {
+    runnerKind = task.runnerKind;
+    onEvent({ type: 'output', stream: 'stdout', value: { type: 'assistant', message: { content: [{ type: 'text', text: 'done from Claude Code' }] } } });
+    return { result: { lastMessage: 'done from Claude Code' } };
   }});
   try {
     const tools = toolsFor(dataDir);
-    const submitted = await tools.araw_submit.execute({ prompt: 'do it', cwd, isolation: 'shared' });
+    const submitted = await tools.araw_submit.execute({ prompt: 'do it', cwd, isolation: 'shared', agentId: 'claude-code' });
     assert.equal(submitted.ok, true);
     assert.ok(!JSON.stringify(submitted).includes(bridge.info.token));
+    assert.equal(submitted.task.agentId, 'claude-code');
+    assert.equal(submitted.task.runnerKind, 'claude');
     const id = submitted.task.id;
     const finished = await waitFor(async () => {
       const value = await tools.araw_task.execute({ taskId: id });
       return value.task?.status === 'succeeded' ? value : null;
     });
-    assert.equal(finished.task.result.lastMessage, 'done from codex');
+    assert.equal(finished.task.result.lastMessage, 'done from Claude Code');
+    assert.equal(runnerKind, 'claude');
     assert.ok(finished.events.some(event => event.type === 'output'));
     assertJson(finished);
     const error = await tools.araw_task.execute({ taskId: 'missing' });

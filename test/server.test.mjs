@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startBridge } from '../src/server.mjs';
@@ -69,15 +69,71 @@ test('stores a high-entropy access token in the connection file', async () => {
   } finally { await instance.close(); await rm(dataDir, { recursive: true, force: true }); }
 });
 
-test('persists a strict Codex/DSH agent registry and exposes it in state', async () => {
+test('directory picker API is authenticated, validates its payload, canonicalizes paths, and handles cancellation', async t => {
+  const dataDir = await temp(); const cwd = await temp();
+  const root = await temp(); const alias = join(root, 'project-link');
+  await symlink(cwd, alias, 'junction');
+  const file = join(root, 'not-a-directory'); await writeFile(file, 'file');
+  let selected = alias;
+  let receivedInitialDirectory;
+  let chooserCalls = 0;
+  const instance = await startBridge({
+    dataDir, port: 0, runner: async () => ({}),
+    chooseDirectory: async ({ initialDirectory }) => {
+      chooserCalls++;
+      receivedInitialDirectory = initialDirectory;
+      return selected;
+    },
+  });
+  const auth = { Authorization: `Bearer ${instance.info.token}` };
+  const request = (body, headers = auth) => fetch(`${instance.info.url}/api/browse-directory`, {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  t.after(async () => {
+    await instance.close();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  });
+
+  assert.equal((await request({ initialDirectory: cwd }, {})).status, 401);
+  assert.equal(chooserCalls, 0);
+
+  const valid = await request({ initialDirectory: cwd }).then(response => response.json());
+  assert.deepEqual(valid, { path: cwd, cancelled: false });
+  assert.equal(receivedInitialDirectory, cwd);
+  assert.equal(chooserCalls, 1);
+
+  selected = null;
+  assert.deepEqual(await request({}).then(response => response.json()), { path: null, cancelled: true });
+
+  selected = join(root, 'missing-directory');
+  const missing = await request({}).then(async response => ({ status: response.status, body: await response.json() }));
+  assert.equal(missing.status, 400);
+  assert.match(missing.body.error, /Selected path is not a directory/);
+
+  selected = file;
+  const notDirectory = await request({}).then(async response => ({ status: response.status, body: await response.json() }));
+  assert.equal(notDirectory.status, 400);
+  assert.match(notDirectory.body.error, /Selected path is not a directory/);
+
+  const callsBeforeInvalid = chooserCalls;
+  assert.equal((await request({ initialDirectory: cwd, unexpected: true })).status, 400);
+  assert.equal((await request({ initialDirectory: 'x'.repeat(4097) })).status, 400);
+  assert.equal((await request({ initialDirectory: 42 })).status, 400);
+  assert.equal(chooserCalls, callsBeforeInvalid);
+});
+
+test('persists a strict Codex/DSH/Claude agent registry and exposes it in state', async () => {
   const dataDir = await temp();
   const instance = await startBridge({ dataDir, port: 0, runner: async () => ({}) });
   const auth = { Authorization: `Bearer ${instance.info.token}` };
   const request = (path, options = {}) => fetch(`${instance.info.url}${path}`, { ...options, headers: { ...auth, ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(options.headers || {}) } });
   try {
     const defaults = await request('/api/agents').then(response => response.json());
-    assert.deepEqual(defaults.agents.map(agent => agent.kind), ['codex', 'dsh']);
-    assert.equal((await request('/api/state').then(response => response.json())).agents.length, 2);
+    assert.deepEqual(defaults.agents.map(agent => agent.kind), ['codex', 'dsh', 'claude']);
+    assert.deepEqual(defaults.features, ['claude-code', 'directory-picker']);
+    assert.equal((await request('/api/state').then(response => response.json())).agents.length, 3);
 
     const created = await request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'codex-review', name: 'Review Codex', kind: 'codex', description: 'review metadata', enabled: true }) }).then(response => response.json());
     assert.equal(created.id, 'codex-review');
@@ -99,11 +155,25 @@ test('persists a strict Codex/DSH agent registry and exposes it in state', async
   const restarted = await startBridge({ dataDir, port: 0, runner: async () => ({}) });
   try {
     const agents = await fetch(`${restarted.info.url}/api/agents`, { headers: { Authorization: `Bearer ${restarted.info.token}` } }).then(response => response.json());
-    assert.deepEqual(agents.agents.map(agent => agent.id), ['codex-main', 'dsh-host', 'custom']);
+    assert.deepEqual(agents.agents.map(agent => agent.id), ['codex-main', 'dsh-host', 'claude-code', 'custom']);
   } finally {
     await restarted.close();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test('adds Claude Code to an older persisted registry without replacing existing agents', async t => {
+  const dataDir = await temp();
+  const legacy = [
+    { id: 'codex-main', name: 'Codex', kind: 'codex', description: '', model: null, workerId: null, enabled: true },
+    { id: 'dsh-host', name: 'DSH', kind: 'dsh', description: '', model: null, workerId: null, enabled: true },
+  ];
+  await writeFile(join(dataDir, 'agents.json'), JSON.stringify(legacy));
+  const instance = await startBridge({ dataDir, port: 0, runner: async () => ({}) });
+  t.after(async () => { await instance.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const response = await fetch(`${instance.info.url}/api/agents`, { headers: { Authorization: `Bearer ${instance.info.token}` } }).then(value => value.json());
+  assert.deepEqual(response.agents.map(agent => agent.id), ['codex-main', 'dsh-host', 'claude-code']);
+  assert.deepEqual(response.agents.map(agent => agent.kind), ['codex', 'dsh', 'claude']);
 });
 
 test('task creation resolves enabled agent metadata and rejects unavailable worker defaults', async () => {

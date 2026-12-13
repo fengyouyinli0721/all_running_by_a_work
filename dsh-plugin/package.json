@@ -2,7 +2,7 @@
   "name": "@local/all-running-by-a-work-dsh",
   "version": "0.1.0",
   "private": true,
-  "description": "DSH tools for submitting and managing parallel Codex tasks in All running by a work.",
+  "description": "DSH tools for submitting and managing parallel Codex, DSH, and Claude Code tasks in All running by a work.",
   "type": "module",
   "exports": {
     ".": "./index.js",

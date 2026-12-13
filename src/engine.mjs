@@ -6,6 +6,7 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { runClaude, resolveClaudeCommand } from './claude-runner.mjs';
 import { runDsh, resolveDshCommand } from './dsh-runner.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -254,7 +255,7 @@ async function git(args, options = {}) {
 }
 
 export class TaskEngine extends EventEmitter {
-  constructor({ dataDir, maxConcurrency = 3, maxConversationTurns = 90, runner, codexCommand, dshCommand } = {}) {
+  constructor({ dataDir, maxConcurrency = 3, maxConversationTurns = 90, runner, codexCommand, dshCommand, claudeCommand } = {}) {
     super();
     if (!dataDir) throw new Error('dataDir is required');
     this.dataDir = resolve(dataDir);
@@ -262,18 +263,19 @@ export class TaskEngine extends EventEmitter {
     this.maxConversationTurns = validateMaxConversationTurns(maxConversationTurns);
     this.codexCommand = codexCommand;
     this.dshCommand = dshCommand;
+    this.claudeCommand = claudeCommand;
     this.runner = runner || ((options) => {
       const cli = fileURLToPath(new URL('../agent-tools/coordination.mjs', import.meta.url));
       const coordinationDirectory = dirname(cli);
       const commands = `node "${cli}"`;
       const scope = ` --data-dir "${this.dataDir}"`;
       const coordination = options.task?.runnerKind === 'dsh'
-        ? `Delegate work with the DSH tool araw_delegate({taskId:"${options.task.id}",tasks:[{agentId:"codex-main",prompt:"Specific subtask"}]}). Use araw_task({taskId:"${options.task.id}"}) to inspect the children and their results. Select another enabled Agent ID for DSH. Do not use a shell or run local CLI commands.`
-        : `List child results: ${commands} children ${options.task.id}${scope}\nDelegate work: ${commands} delegate ${options.task.id} --agent codex-main --prompt "Specific subtask"${scope}\nUse --agent dsh-host for DSH. Inspect: ${commands} status TASK_ID${scope}\nContinue a finished child: ${commands} continue TASK_ID --prompt "Next instruction"${scope}\nCancel: ${commands} cancel TASK_ID${scope}`;
-      const prompt = `${options.prompt}\n\n[Local window coordination]\nYour task ID: ${options.task.id}. Group: ${options.task.orchestrationId || options.task.id}. Role: ${options.task.orchestrationRole || 'leader'}.\nYou may create and direct child Codex or DSH task windows using the coordination mechanism below. They run independently and return task IDs; the group has a limit of 12 independent windows.\n${coordination}\nNew children use the original source project in isolated worktrees; inspect their executionCwd before integrating changes. Do not claim they share your uncommitted edits.\nNever wait for a child while occupying its only available worker; delegate then finish this turn and review later if the queue cannot run it. Do not auto-merge child worktrees.\n[/Local window coordination]`;
-      return options.task?.runnerKind === 'dsh'
-        ? runDsh({ ...options, prompt, dshCommand: this.dshCommand, additionalDirectories: [coordinationDirectory] })
-        : runCodex({ ...options, prompt, codexCommand: this.codexCommand, coordinationDirectory });
+        ? `Delegate work with the DSH tool araw_delegate({taskId:"${options.task.id}",tasks:[{agentId:"codex-main",prompt:"Specific subtask"}]}). Use araw_task({taskId:"${options.task.id}"}) to inspect the children and their results. Choose any enabled Agent ID, including codex-main, dsh-host or claude-code. Do not use a shell or run local CLI commands.`
+        : `List child results: ${commands} children ${options.task.id}${scope}\nDelegate work: ${commands} delegate ${options.task.id} --agent codex-main --prompt "Specific subtask"${scope}\nChoose any enabled Agent ID, including codex-main, dsh-host or claude-code. Inspect: ${commands} status TASK_ID${scope}\nContinue a finished child: ${commands} continue TASK_ID --prompt "Next instruction"${scope}\nCancel: ${commands} cancel TASK_ID${scope}`;
+      const prompt = `${options.prompt}\n\n[Local window coordination]\nYour task ID: ${options.task.id}. Group: ${options.task.orchestrationId || options.task.id}. Role: ${options.task.orchestrationRole || 'leader'}.\nYou may create and direct child Codex, DSH or Claude Code task windows using the coordination mechanism below. They run independently and return task IDs; the group has a limit of 12 independent windows.\n${coordination}\nNew children use the original source project in isolated worktrees; inspect their executionCwd before integrating changes. Do not claim they share your uncommitted edits.\nNever wait for a child while occupying its only available worker; delegate then finish this turn and review later if the queue cannot run it. Do not auto-merge child worktrees.\n[/Local window coordination]`;
+      if (options.task?.runnerKind === 'dsh') return runDsh({ ...options, prompt, dshCommand: this.dshCommand, additionalDirectories: [coordinationDirectory] });
+      if (options.task?.runnerKind === 'claude') return runClaude({ ...options, prompt, claudeCommand: this.claudeCommand, additionalDirectories: [coordinationDirectory] });
+      return runCodex({ ...options, prompt, codexCommand: this.codexCommand, coordinationDirectory });
     });
     if (typeof this.runner !== 'function') throw new TypeError('runner must be a function');
     this.tasks = new Map();
@@ -399,7 +401,7 @@ export class TaskEngine extends EventEmitter {
     if (typeof title === 'string' && title.length > MAX_TITLE_CHARS) throw new Error(`title must be at most ${MAX_TITLE_CHARS} characters`);
     if (model !== undefined && model !== null && typeof model !== 'string') throw new Error('model must be a string');
     if (typeof model === 'string' && model.length > MAX_MODEL_CHARS) throw new Error(`model must be at most ${MAX_MODEL_CHARS} characters`);
-    if (!['codex', 'dsh'].includes(runnerKind)) throw new Error('runnerKind must be codex or dsh');
+    if (!['codex', 'dsh', 'claude'].includes(runnerKind)) throw new Error('runnerKind must be codex, dsh or claude');
     if (runnerKind === 'dsh' && model) throw new Error('DSH uses its headless profile model; configure that model in DSH');
     if (orchestrationId != null && (typeof orchestrationId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(orchestrationId))) throw new Error('orchestrationId must be 1-64 letters, numbers, _ or -');
     if (parentTaskId != null && (typeof parentTaskId !== 'string' || !this.tasks.has(parentTaskId))) throw new Error('parentTaskId must reference an existing task');
@@ -573,7 +575,9 @@ export class TaskEngine extends EventEmitter {
         const value = event?.stream === 'stdout' ? event.value : null;
         const id = task.runnerKind === 'dsh'
           ? (value?.type === 'session' ? value.sessionId : null)
-          : (value?.type === 'thread.started' ? value.thread_id : null);
+          : task.runnerKind === 'claude'
+            ? value?.session_id
+            : (value?.type === 'thread.started' ? value.thread_id : null);
         if (typeof id === 'string' && id !== task.threadId) {
           task.threadId = id;
           this._persist().catch(error => this.emit('persistenceError', error));
@@ -682,7 +686,13 @@ export class TaskEngine extends EventEmitter {
       const version = await execFileAsync(dsh.file, [...dsh.prefix, '--version'], { windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 });
       dshVersion = String(version.stdout || '').trim().slice(0, 200) || null; dshAvailable = true;
     } catch { /* Availability only; never launch a model request from the health probe. */ }
-    const value = { initialized: this.initialized, active: this.active.size, maxConcurrency: this.maxConcurrency, maxConversationTurns: this.maxConversationTurns, codex: codex ? `${codex.file} ${codex.prefix.join(' ')}`.trim() : null, codexAvailable, codexVersion, authConfigured: authenticated, authenticated, error, dshAvailable, dshVersion };
+    let claudeAvailable = false; let claudeVersion = null;
+    try {
+      const claude = await resolveClaudeCommand(this.claudeCommand);
+      const version = await execFileAsync(claude.file, [...claude.prefix, '--version'], { windowsHide: true, timeout: 8000, maxBuffer: 64 * 1024 });
+      claudeVersion = String(version.stdout || '').trim().slice(0, 200) || null; claudeAvailable = true;
+    } catch { /* Availability only; never launch a model request from the health probe. */ }
+    const value = { initialized: this.initialized, active: this.active.size, maxConcurrency: this.maxConcurrency, maxConversationTurns: this.maxConversationTurns, codex: codex ? `${codex.file} ${codex.prefix.join(' ')}`.trim() : null, codexAvailable, codexVersion, authConfigured: authenticated, authenticated, error, dshAvailable, dshVersion, claudeAvailable, claudeVersion };
     this._healthCache = { checkedAt: Date.now(), value };
     return clone(value);
   }

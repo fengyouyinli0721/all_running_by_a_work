@@ -230,6 +230,31 @@ test('failed runner retains its thread and partial result for explicit continuat
   assert.equal(engine.getTask(next.id).conversationTurns, 2);
 });
 
+test('Claude session IDs are persisted during execution and reused after cancellation', async t => {
+  const calls = [];
+  const { engine, cwd } = await continuationFixture(t, { runner: ({ threadId, onEvent, signal }) => {
+    calls.push(threadId);
+    if (calls.length > 1) return Promise.resolve({ result: { threadId, lastMessage: 'continued' } });
+    onEvent({ type: 'output', stream: 'stdout', value: { type: 'system', session_id: 'claude-session-live' } });
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => {
+      const error = Object.assign(new Error('cancelled'), { code: 'CANCELLED', threadId: 'claude-session-live' });
+      reject(error);
+    }, { once: true }));
+  } });
+  const task = await engine.createTask({ prompt: 'inspect', cwd, isolation: 'shared', agentId: 'claude-code', agentName: 'Claude Code', runnerKind: 'claude' });
+  await waitFor(() => engine.getTask(task.id).threadId === 'claude-session-live');
+  await engine.cancelTask(task.id);
+  await waitFor(() => engine.snapshot().workers.every(worker => worker.status === 'idle'));
+  const saved = JSON.parse(await readFile(join(engine.dataDir, 'state.json'), 'utf8')).tasks.find(item => item.id === task.id);
+  assert.equal(saved.status, 'cancelled');
+  assert.equal(saved.threadId, 'claude-session-live');
+
+  const next = await engine.continueTask(task.id, { prompt: 'continue' });
+  await waitFor(() => engine.getTask(next.id).status === 'succeeded');
+  assert.equal(calls[1], 'claude-session-live');
+  assert.equal(engine.getTask(next.id).runnerKind, 'claude');
+});
+
 test('continuations sharing a reused worktree are serialized across workers', async t => {
   const data = await temp(); const repo = await gitRepo();
   let running = 0; let peak = 0; const paths = [];

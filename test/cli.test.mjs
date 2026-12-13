@@ -89,6 +89,11 @@ test('CLI commander creates a child window and can inspect and continue it', asy
   const child = delegated.results[0].task;
   assert.equal(child.parentTaskId, leader.id); assert.equal(child.runnerKind, 'dsh');
   await finish(bridge.engine, child.id);
+  const claudeDispatch = await json(dataDir, 'submit', '--cwd', cwd, '--prompt', 'review the implementation', '--agent', 'claude-code', '--shared');
+  assert.equal(claudeDispatch.agentId, 'claude-code');
+  assert.equal(claudeDispatch.runnerKind, 'claude');
+  assert.equal(claudeDispatch.agentName, 'Claude Code');
+  await finish(bridge.engine, claudeDispatch.id);
   const listed = await json(dataDir, 'children', leader.id);
   assert.equal(listed.children[0].result.lastMessage, 'CHILD_OK');
   const next = (await json(dataDir, 'continue', child.id, '--prompt', 'review again')).task;

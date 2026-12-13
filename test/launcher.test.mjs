@@ -72,6 +72,27 @@ test('launcher rejects a live older service and invalid discovery without starti
   await assert.rejects(launch({ dataDir, noOpen: true }, { spawnProcess: unusedSpawn, fetch: () => { throw new Error('Must reject before network'); } }), /bridge.json 无效/);
 });
 
+test('launcher refuses to reuse a service that predates Claude and directory selection', async t => {
+  const dataDir = await temp();
+  const bridge = await startBridge({ dataDir, port: 0, runner: async () => ({ result: 'fixture' }) });
+  t.after(async () => { await bridge.close(); await rm(dataDir, { recursive: true, force: true }); });
+  let spawned = false;
+  const fetchOldService = async (url, options) => {
+    const response = await fetch(url, options);
+    if (!String(url).endsWith('/api/agents')) return response;
+    await response.body?.cancel();
+    return new Response(JSON.stringify({ agents: [
+      { id: 'codex-main', kind: 'codex' }, { id: 'dsh-host', kind: 'dsh' },
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  await assert.rejects(
+    launch({ dataDir, noOpen: true }, { fetch: fetchOldService, spawnProcess: () => { spawned = true; throw new Error('Should not start a second service'); } }),
+    /还不支持 Claude Code 和工作目录弹窗/,
+  );
+  assert.equal(spawned, false);
+  assert.equal((await bridge.engine.getHealth()).initialized, true);
+});
+
 test('launcher bounds readiness wait and reports the local log path without leaking tokens', async t => {
   const dataDir = await temp();
   t.after(() => rm(dataDir, { recursive: true, force: true }));

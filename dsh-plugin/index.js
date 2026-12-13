@@ -66,7 +66,7 @@ const objectOutput = {
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 };
 const taskId = { type: 'string', description: 'Task ID returned by araw_submit, araw_continue, or araw_retry.' };
-const prompt = { type: 'string', description: 'Nonempty instructions for Codex, at most 20,000 characters.' };
+const prompt = { type: 'string', description: 'Nonempty instructions for the selected Agent, at most 20,000 characters.' };
 const parameters = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 // Raw definitions keep this Host-only bundle dependency-free. DSH's raw registry
@@ -82,7 +82,7 @@ function validateArgs(schema, args) {
     if (spec.enum && !spec.enum.includes(value)) throw new Error(`${key} must be one of ${spec.enum.join(', ')}`);
   }
   for (const key of schema.required) if (!Object.hasOwn(args, key)) throw new Error(`${key} is required`);
-  for (const key of ['prompt', 'cwd', 'taskId']) {
+  for (const key of ['prompt', 'cwd', 'taskId', 'agentId']) {
     if (args[key] !== undefined && !args[key].trim()) throw new Error(`${key} must not be empty`);
   }
   if (args.cwd !== undefined && !isAbsolute(args.cwd.trim())) throw new Error('cwd must be an absolute project directory');
@@ -96,7 +96,7 @@ export function buildTaskTools(config = {}) {
   const definitions = [
     {
       name: 'araw_status',
-      description: 'Show the latest 100 Codex task summaries, total and per-state counts, worker queue, conversation turn limit, and connection health. Use araw_task with a known ID for older tasks.',
+      description: 'Show the latest 100 task summaries across Codex, DSH, Claude Code, and configured Agents, total and per-state counts, worker queue, conversation turn limit, and connection health. Use araw_task with a known ID for older tasks.',
       parameters: parameters(),
       async execute(_args, exec) {
         const results = await Promise.allSettled([callApi(config, '/status', exec), callApi(config, '/health', exec)]);
@@ -104,33 +104,34 @@ export function buildTaskTools(config = {}) {
         if (failed) throw failed.reason;
         const [state, health] = results.map(result => result.value);
         return { ok: true, ...state, health: Object.fromEntries(
-          ['service', 'version', 'active', 'maxConcurrency', 'maxConversationTurns', 'codex', 'codexAvailable', 'codexVersion', 'authConfigured', 'authenticated', 'error']
+          ['service', 'version', 'active', 'maxConcurrency', 'maxConversationTurns', 'codex', 'codexAvailable', 'codexVersion', 'authConfigured', 'authenticated', 'error', 'dshAvailable', 'dshVersion', 'claudeAvailable', 'claudeVersion']
             .filter(key => health[key] !== undefined).map(key => [key, health[key]]),
         ) };
       },
     },
     {
       name: 'araw_submit',
-      description: 'Submit a task to a persistent Codex worker. Uses an isolated Git worktree by default; shared-directory execution is opt-in.',
+      description: 'Submit a task to a configured Codex, DSH, Claude Code, or custom Agent. Omit agentId to use the service default. Uses an isolated Git worktree by default; shared-directory execution is opt-in.',
       parameters: parameters({
         prompt,
+        agentId: { type: 'string', description: 'Optional ID from the service Agent registry, for example codex-main, dsh-host, or claude-code.' },
         title: { type: 'string', description: 'Short display title, at most 100 characters.' },
         cwd: { type: 'string', description: 'Required absolute project directory on the bridge host.' },
         workerId: { type: 'string', description: 'Optional worker slot, for example worker-1.' },
         isolation: { type: 'string', enum: ['worktree', 'shared'], description: 'worktree (default) or shared project directory.' },
-        model: { type: 'string', description: 'Optional Codex model override, at most 100 characters.' },
+        model: { type: 'string', description: 'Optional model override for Codex or Claude Code, at most 100 characters.' },
       }, ['prompt', 'cwd']),
       async execute(args, exec) {
         const task = await callApi(config, '/tasks', { ...exec, method: 'POST', body: {
           prompt: args.prompt, title: args.title, cwd: args.cwd.trim(), workerId: args.workerId,
-          isolation: args.isolation || 'worktree', model: args.model,
+          isolation: args.isolation || 'worktree', model: args.model, agentId: args.agentId,
         } });
         return { ok: true, task };
       },
     },
     {
       name: 'araw_task',
-      description: 'Inspect one task, its Codex thread and conversation lineage, result, and recent ordered output events.',
+      description: 'Inspect one task, its Agent session and conversation lineage, result, and recent ordered output events.',
       parameters: parameters({ taskId, after: { type: 'integer', description: 'Nonnegative event cursor; only return events with IDs greater than this value.' } }, ['taskId']),
       async execute(args, exec) {
         const id = encodeURIComponent(args.taskId);
@@ -169,10 +170,10 @@ export function buildTaskTools(config = {}) {
     },
     {
       name: 'araw_continue',
-      description: 'Continue a finished Codex task with a new prompt. Resumes its saved thread by default; freshSession starts a handoff in a new session. Returns the new task.',
+      description: 'Continue a finished Codex, DSH, Claude Code, or configured Agent task with a new prompt. Resumes its saved session by default; freshSession starts a handoff in a new session. Returns the new task.',
       parameters: parameters({
         taskId, prompt,
-        freshSession: { type: 'boolean', description: 'Default false: resume the saved Codex thread. Set true for a fresh-session handoff carrying the service-generated context.' },
+        freshSession: { type: 'boolean', description: 'Default false: resume the saved Agent session. Set true for a fresh-session handoff carrying service-generated context.' },
       }, ['taskId', 'prompt']),
       async execute(args, exec) {
         const response = await callApi(config, `/tasks/${encodeURIComponent(args.taskId)}/continue`, {
@@ -183,7 +184,7 @@ export function buildTaskTools(config = {}) {
       },
     },
     ...[
-      ['araw_cancel', 'cancel', 'Cancel a queued or running task. The active Codex process tree is stopped.'],
+      ['araw_cancel', 'cancel', 'Cancel a queued or running task and stop its active Agent process tree.'],
       ['araw_retry', 'retry', 'Retry a failed, cancelled, or interrupted task using its saved project and execution settings.'],
     ].map(([name, action, description]) => ({
       name, description, parameters: parameters({ taskId }, ['taskId']),

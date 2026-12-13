@@ -14,7 +14,7 @@ async function sources(directory) {
   }
   return files;
 }
-const files = (await Promise.all(['src', 'web', 'test', 'scripts', 'dsh-plugin'].map(name => sources(join(root, name))))).flat().sort();
+const files = (await Promise.all(['src', 'web', 'test', 'scripts', 'dsh-plugin', 'agent-tools'].map(name => sources(join(root, name))))).flat().sort();
 for (const path of files) {
   try { execFileSync(process.execPath, ['--check', path], { stdio: 'pipe', windowsHide: true }); }
   catch (error) {

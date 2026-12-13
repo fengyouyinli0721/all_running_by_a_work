@@ -9,8 +9,8 @@
 </head>
 <body>
   <header class="topbar">
-    <div><span class="mark">ARAW</span><h1>All running by a work</h1><p>DSH × Codex 并行工作台</p></div>
-    <div class="header-actions"><span id="health" class="pill" role="status">连接中…</span><span id="codex-health" class="pill">Codex 检查中…</span><span id="dsh-health" class="pill">DSH 检查中…</span><button id="refresh" class="ghost">刷新 / 重连</button></div>
+    <div><span class="mark">ARAW</span><h1>All running by a work</h1><p>DSH × Codex × Claude Code 并行工作台</p></div>
+    <div class="header-actions"><span id="health" class="pill" role="status">连接中…</span><span id="codex-health" class="pill">Codex 检查中…</span><span id="dsh-health" class="pill">DSH 检查中…</span><span id="claude-health" class="pill">Claude Code 检查中…</span><button id="refresh" class="ghost">刷新 / 重连</button></div>
   </header>
   <div class="connection-bar"><span id="connection-detail" role="status">正在连接本地共享服务…</span><span id="notice" role="status" aria-live="polite"></span><button id="popup-fallback" class="ghost small" hidden>在本页查看</button></div>
   <main class="layout">
@@ -19,12 +19,12 @@
       <form id="task-form">
         <label>任务标题<input id="title" name="title" maxlength="100" placeholder="例如：修复登录页测试"></label>
         <label>最近项目<select id="project-quickpick"><option value="">选择最近使用的项目</option></select></label>
-        <label>工作目录<input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"></label>
+        <div class="directory-field"><label for="cwd">工作目录</label><div class="directory-input"><input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"><button id="browse-directory" type="button" class="ghost">选择文件夹</button></div><p id="directory-status" class="hint" role="status" aria-live="polite"></p></div>
         <label>给所选 Agent 的指令<textarea id="prompt" name="prompt" required rows="7" maxlength="20000" placeholder="明确写出要完成、验证和交付的内容"></textarea></label>
           <fieldset class="agent-picker-field"><legend>可用子窗口 Agent</legend><div id="agent-picker" class="agent-picker"></div><p class="hint">主控会把任务拆成不同子任务，再从这些 Agent 中挑选子窗口执行。</p></fieldset>
           <div class="row window-controls"><label>编队窗口总数（1–12）<input id="window-count" type="number" min="1" max="12" value="2"></label><label>主控 Agent<select id="lead-agent"></select></label></div>
           <div id="dispatch-results" class="dispatch-results" role="status" aria-live="polite" hidden></div>
-        <details class="advanced-options"><summary>高级设置</summary><div class="row"><label>指定槽位<select id="worker" name="worker"><option value="">自动分配</option></select></label><label>Codex 模型<input id="model" name="model" maxlength="100" placeholder="沿用 Agent 配置"></label></div>
+        <details class="advanced-options"><summary>高级设置</summary><div class="row"><label>指定槽位<select id="worker" name="worker"><option value="">自动分配</option></select></label><label>Codex / Claude 模型<input id="model" name="model" maxlength="100" placeholder="沿用 Agent 配置"></label></div>
         <label class="check"><input id="shared" type="checkbox"> 共享原目录（仅在任务不会同时改文件时使用）</label>
         <p class="hint">DSH 使用 headless profile 的模型配置；指定同一槽位或共享目录时按顺序执行。</p></details>
         <button id="submit-task" class="primary" type="submit">创建主控并派发编队</button><span id="form-status" class="form-status" role="status"></span>
@@ -32,7 +32,7 @@
       </form>
       <section class="agent-panel" aria-labelledby="agent-title">
         <div class="panel-head">
-          <div><h2 id="agent-title">Agent 控制中心</h2><p class="hint">Codex 与 DSH Agent 共用实时队列</p></div>
+          <div><h2 id="agent-title">Agent 控制中心</h2><p class="hint">Codex、DSH 与 Claude Code 共用实时队列</p></div>
           <button id="add-agent" class="primary small" type="button">＋新增 Agent</button>
         </div>
         <div id="agent-summary" class="agent-summary" role="status"></div>
@@ -41,13 +41,13 @@
           <div class="agent-form-head"><strong id="agent-form-title">新增 Agent</strong><button id="cancel-agent" class="ghost small" type="button">取消</button></div>
           <div class="agent-form-grid">
             <label>显示名称<input id="agent-name" maxlength="60" required placeholder="例如：前端 Codex"></label>
-            <label>连接侧<select id="agent-channel"><option value="codex">Codex</option><option value="dsh">DSH Agent</option></select></label>
+            <label>连接侧<select id="agent-channel"><option value="codex">Codex</option><option value="dsh">DSH Agent</option><option value="claude">Claude Code</option></select></label>
             <label>默认槽位<select id="agent-worker"><option value="">自动分配</option></select></label>
-            <label>Codex 默认模型<input id="agent-model" maxlength="100" placeholder="沿用服务配置"></label>
+            <label>默认模型<input id="agent-model" maxlength="100" placeholder="沿用服务配置"></label>
             <label class="agent-wide">说明<input id="agent-description" maxlength="240" placeholder="例如：负责前端修复与浏览器验收"></label>
             <label class="check agent-wide"><input id="agent-enabled" type="checkbox" checked> 启用此 Agent</label>
           </div>
-          <p class="hint">Agent 配置在各窗口共享。Codex 与 DSH 分别使用本机已有的 CLI 和账户配置。</p>
+          <p class="hint">Agent 配置在各窗口共享。各通道使用本机已有的 CLI 和账户配置；DSH 使用 headless profile 的模型配置。</p>
           <button id="save-agent" class="primary" type="submit">保存 Agent</button><span id="agent-form-status" class="form-status" role="status"></span>
         </form>
       </section>

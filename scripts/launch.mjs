@@ -46,6 +46,9 @@ async function probe(dataDir, timeout = 1500, fetchApi = fetch) {
   let value;
   try { value = await response.json(); } catch { throw new Error('已有服务返回了无效数据，请重启此项目的服务后重试。'); }
   if (!Array.isArray(value?.agents)) throw new Error('已有服务尚不兼容 Agent 管理接口，请更新并重启服务。');
+  if (!value.agents.some(agent => agent?.kind === 'claude') || !value.features?.includes('directory-picker')) {
+    throw new Error('已有服务还不支持 Claude Code 和工作目录弹窗。请先停止旧服务，再双击启动器；可运行 node src/cli.mjs doctor 查看服务 PID。');
+  }
   return { url: info.url, pid: info.pid };
 }
 

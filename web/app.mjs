@@ -33,6 +33,7 @@ let detailTaskId = '';
 let fallbackView;
 let submitting = false;
 let continuing = false;
+let choosingDirectory = false;
 const outputCache = new Map();
 const pendingActions = new Set();
 const followups = new Map();
@@ -149,7 +150,7 @@ function visibleTasks() {
   if (selectedTaskId) return state.tasks.filter(task => task.id === selectedTaskId);
   return state.tasks.filter(task => !workerFilter || task.workerId === workerFilter).slice().reverse();
 }
-const agentKindNames = { codex: 'Codex', dsh: 'DSH Agent' };
+const agentKindNames = { codex: 'Codex', dsh: 'DSH Agent', claude: 'Claude Code' };
 function agentFor(id) { return (state.agents || []).find(agent => agent.id === id); }
 function renderMetrics() {
   const tasks = state.tasks;
@@ -163,14 +164,14 @@ function renderMetrics() {
   $('metric-attention').textContent = attention;
   $('metric-workers').textContent = state.workers.length;
   $('command-sync').textContent = connected ? '实时同步' : (lastSync ? `最后同步 ${lastSync}` : '等待同步');
-  const channels = ['codex', 'dsh'].map(kind => {
+  const channels = [...new Set([...Object.keys(agentKindNames), ...(state.agents || []).map(agent => agent.kind), ...tasks.map(task => task.runnerKind)].filter(Boolean))].map(kind => {
     const channelTasks = tasks.filter(task => (task.runnerKind || agentFor(task.agentId)?.kind || 'codex') === kind);
     const running = channelTasks.filter(task => ['preparing', 'running'].includes(task.status)).length;
     const queued = channelTasks.filter(task => task.status === 'queued').length;
     const completed = channelTasks.filter(task => task.status === 'succeeded').length;
     const node = element('div', `agent-lane ${kind}`);
     const heading = element('div', 'agent-lane-heading');
-    heading.append(element('strong', '', `${agentKindNames[kind]} 通道`), element('span', '', `${running} 运行 · ${queued} 排队 · ${completed} 完成`));
+    heading.append(element('strong', '', `${agentKindNames[kind] || kind} 通道`), element('span', '', `${running} 运行 · ${queued} 排队 · ${completed} 完成`));
     node.append(heading);
     const recent = element('div', 'agent-lane-tasks');
     recent.append(...channelTasks.slice(-3).reverse().map(task => button(`${statusNames[task.status] || task.status} · ${task.title || task.id.slice(0, 8)}`, 'select-task', task.id, 'ghost small')));
@@ -213,7 +214,7 @@ function renderAgents() {
   const nodes = agents.map(agent => {
     const node = element('article', `agent-card ${agent.enabled !== false ? 'active' : ''}`);
     const head = element('div', 'agent-card-head');
-    head.append(element('span', 'agent-name', agent.name || agent.id), element('span', `agent-kind ${agent.kind === 'dsh' ? 'dsh' : ''}`, agentKindNames[agent.kind] || agent.kind || 'Agent'));
+    head.append(element('span', 'agent-name', agent.name || agent.id), element('span', `agent-kind ${agent.kind || ''}`, agentKindNames[agent.kind] || agent.kind || 'Agent'));
     node.append(head);
     node.append(element('div', 'agent-meta', agent.description || '未填写说明'));
     const settings = [agent.workerId ? `槽位 ${agent.workerId}` : '自动分配', agent.model || '默认模型', agent.enabled === false ? '已停用' : '已启用'];
@@ -221,7 +222,7 @@ function renderAgents() {
     const actions = element('div', 'agent-actions');
     const toggle = button(selectedAgentIds.has(agent.id) ? '取消并行派发' : '加入并行派发', 'toggle-agent', agent.id, 'ghost small'); toggle.disabled = agent.enabled === false;
     actions.append(toggle, button('编辑', 'edit-agent', agent.id, 'ghost small'));
-    if (!['codex-main', 'dsh-host'].includes(agent.id)) actions.append(button('删除', 'delete-agent', agent.id, 'ghost small'));
+    if (!['codex-main', 'dsh-host', 'claude-code'].includes(agent.id)) actions.append(button('删除', 'delete-agent', agent.id, 'ghost small'));
     node.append(actions); return node;
   });
   $('agents').replaceChildren(...(nodes.length ? nodes : [element('div', 'empty', '暂无 Agent 配置。点击“新增 Agent”开始。')]));
@@ -232,7 +233,7 @@ function ensureAgentSelection() {
   let saved;
   try { saved = JSON.parse(storage.get(draftKey))?.agentIds; } catch {}
   const enabledIds = state.agents.filter(agent => agent.enabled !== false).map(agent => agent.id);
-  const initial = Array.isArray(saved) ? saved : ['codex-main', 'dsh-host'].filter(id => enabledIds.includes(id));
+  const initial = Array.isArray(saved) ? saved : enabledIds;
   selectedAgentIds = new Set(initial.filter(id => enabledIds.includes(id)));
   const savedLead = (() => { try { return JSON.parse(storage.get(draftKey))?.leadAgentId; } catch { return ''; } })();
   selectedLeadAgentId = savedLead && enabledIds.includes(savedLead) ? savedLead : selectedAgentIds.values().next().value || enabledIds[0] || '';
@@ -256,9 +257,10 @@ function resetAgentForm() {
   syncAgentModel();
 }
 function syncAgentModel() {
-  const dsh = $('agent-channel').value === 'dsh';
+  const kind = $('agent-channel').value;
+  const dsh = kind === 'dsh';
   $('agent-model').disabled = dsh;
-  $('agent-model').placeholder = dsh ? '使用 DSH headless profile 配置' : '沿用 Codex 配置';
+  $('agent-model').placeholder = dsh ? '使用 DSH headless profile 配置' : `沿用 ${agentKindNames[kind] || kind} 配置`;
 }
 function openAgentForm(agent = null) {
   $('agent-form').hidden = false; $('agent-form').dataset.id = agent?.id || '';
@@ -607,6 +609,31 @@ $('project-quickpick').onchange = () => {
   if ($('project-quickpick').value) $('cwd').value = $('project-quickpick').value;
   saveDraft();
 };
+$('browse-directory').onclick = async () => {
+  if (choosingDirectory) return;
+  choosingDirectory = true;
+  $('browse-directory').disabled = true;
+  $('directory-status').textContent = '正在打开系统文件夹选择器…';
+  try {
+    const selected = await api('/browse-directory', {
+      method: 'POST', body: JSON.stringify({ initialDirectory: $('cwd').value.trim() }),
+      signal: AbortSignal.timeout(10 * 60 * 1000),
+    });
+    if (selected.cancelled || selected.path == null) {
+      $('directory-status').textContent = '已取消选择，保留原工作目录。';
+      return;
+    }
+    if (typeof selected.path !== 'string' || !selected.path.trim()) throw new Error('服务未返回有效的工作目录');
+    $('cwd').value = selected.path;
+    saveDraft();
+    $('directory-status').textContent = '已选择工作目录。';
+  } catch (error) {
+    $('directory-status').textContent = `目录选择失败：${error.message}；原工作目录已保留。`;
+  } finally {
+    choosingDirectory = false;
+    $('browse-directory').disabled = false;
+  }
+};
 async function dispatchOne(agentId, basePayload, name, metadata = {}) {
   const key = metadata.key || `dispatch:${agentId}`;
   if (pendingActions.has(key)) return { ok: false, error: '正在提交' };
@@ -772,7 +799,15 @@ async function refreshHealth() {
     $('dsh-health').textContent = health.dshAvailable ? `DSH ${health.dshVersion || '可用'}` : 'DSH CLI 未就绪';
     $('dsh-health').className = `pill ${health.dshAvailable ? 'ok' : 'bad'}`;
     $('dsh-health').title = 'CLI 检测；DSH 使用 headless profile 的模型和账户配置';
-  } catch { $('codex-health').textContent = 'Codex 状态未知'; $('codex-health').className = 'pill'; }
+    $('claude-health').textContent = health.claudeAvailable ? `Claude Code ${health.claudeVersion || '可用'}` : 'Claude Code CLI 未就绪';
+    $('claude-health').className = `pill ${health.claudeAvailable ? 'ok' : 'bad'}`;
+    $('claude-health').title = 'CLI 检测；Claude Code 使用本机账户与模型配置';
+  } catch {
+    for (const [kind, label] of Object.entries(agentKindNames)) {
+      $(`${kind}-health`).textContent = `${label} 状态未知`;
+      $(`${kind}-health`).className = 'pill';
+    }
+  }
   if (!$('dsh-health').textContent.startsWith('DSH ')) { $('dsh-health').textContent = 'DSH 状态未知'; $('dsh-health').className = 'pill'; }
 }
 restoreDraft();
