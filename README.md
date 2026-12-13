@@ -30,7 +30,7 @@ Codex 和 Claude Code 使用各自本机已配置的账户与配置。仓库不�
 
 ## Windows 快速开始
 
-双击项目根目录的 **`Start-Command-Center.cmd`**。它会在后台启动服务并打开图形指挥台；已有新版服务时直接复用。在“快速开始”中选择文件夹、写下任务要求并点击“开始工作”；默认使用 Claude Code（不可用时选 Codex），直接在所选目录执行。并行编队可展开后启用；点击“＋新增 Agent”可添加 Codex、DSH 或 Claude Code Agent，配置会在窗口间共享并在重启后保留。
+双击项目根目录的 **`Start-Command-Center.cmd`**。它会在后台启动服务并打开图形指挥台；已有新版服务时直接复用。在“快速开始”中选择文件夹、写下任务要求并点击“开始工作”；默认选择 Claude Code，可从下拉框切换 Agent，任务会直接在所选目录执行。并行编队可展开后启用；点击“＋新增 Agent”可添加 Codex、DSH 或 Claude Code Agent，配置会在窗口间共享并在重启后保留。
 
 若需要手动启动或排查问题：
 

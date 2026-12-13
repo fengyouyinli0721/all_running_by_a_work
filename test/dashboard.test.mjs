@@ -450,6 +450,23 @@ test('defaults to one Claude Code window working directly in an ordinary folder'
   assert.equal(payload.cwd, 'C:\\Users\\me\\ordinary-folder');
 });
 
+test('migrates an older saved draft to the direct single-agent quick start', async t => {
+  const backend = makeBackend([]);
+  backend.state.agents.push({ id: 'claude-code', name: 'Claude Code', kind: 'claude', description: 'Claude CLI worker', enabled: true });
+  const storageData = new Map([['araw.draft', JSON.stringify({ title: 'Old title', cwd: 'C:\\projects\\old', prompt: 'Old request', agentIds: ['codex-main', 'dsh-host'], leadAgentId: 'codex-main', windowCount: '2', shared: false })]]);
+  const app = bootDashboard(backend, { storageData });
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('lead-agent').options.length === 3);
+  const draft = JSON.parse(storageData.get('araw.draft'));
+  assert.equal(draft.version, 2);
+  assert.deepEqual(draft.agentIds, []);
+  assert.equal(draft.windowCount, '1');
+  assert.equal(draft.shared, true);
+  assert.equal(app.nodes.get('lead-agent').value, 'claude-code');
+  assert.equal(app.nodes.get('cwd').value, 'C:\\projects\\old');
+  assert.equal(app.nodes.get('prompt').value, 'Old request');
+});
+
 test('adds a Claude Code agent through the channel picker and allows its model setting', async t => {
   const backend = makeBackend([]);
   const app = bootDashboard(backend);
@@ -473,6 +490,7 @@ test('directory picker accepts a selected folder and saves it in this window dra
   t.after(() => app.dispose());
   await waitFor(() => app.nodes.get('health').textContent.includes('实时已连接'));
   app.nodes.get('cwd').value = 'C:\\Users\\me\\old project';
+  app.nodes.get('shared').checked = false;
   await app.nodes.get('browse-directory').onclick();
   const request = backend.requests.find(item => item.path === '/api/browse-directory');
   assert.ok(request);
