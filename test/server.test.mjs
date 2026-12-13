@@ -132,7 +132,7 @@ test('persists a strict Codex/DSH/Claude agent registry and exposes it in state'
   try {
     const defaults = await request('/api/agents').then(response => response.json());
     assert.deepEqual(defaults.agents.map(agent => agent.kind), ['codex', 'dsh', 'claude']);
-    assert.deepEqual(defaults.features, ['claude-code', 'directory-picker', 'worktree-preflight']);
+    assert.deepEqual(defaults.features, ['claude-code', 'directory-picker', 'worktree-preflight', 'retry-worktree-preflight']);
     assert.equal((await request('/api/state').then(response => response.json())).agents.length, 3);
 
     const created = await request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'codex-review', name: 'Review Codex', kind: 'codex', description: 'review metadata', enabled: true }) }).then(response => response.json());

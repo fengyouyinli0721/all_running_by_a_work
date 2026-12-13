@@ -113,6 +113,24 @@ test('rejects a non-repository worktree directory before queuing a task', async 
   }
 });
 
+test('old failed worktree tasks retain the actionable path error when retried', async () => {
+  const data = await temp(); const cwd = await temp();
+  const engine = new TaskEngine({ dataDir: data, runner: async () => ({ result: 'done' }) });
+  await engine.init();
+  try {
+    const task = await engine.createTask({ prompt: 'legacy task', cwd, isolation: 'shared' });
+    await waitFor(() => engine.getTask(task.id).status === 'succeeded');
+    await waitFor(() => engine.snapshot().workers.every(worker => worker.status === 'idle'));
+    const saved = engine.tasks.get(task.id);
+    saved.isolation = 'worktree'; saved.executionCwd = null; saved.status = 'failed'; saved.finishedAt = new Date().toISOString();
+    await engine.retryTask(task.id);
+    await waitFor(() => engine.getTask(task.id).status === 'failed');
+    assert.match(engine.getTask(task.id).error, /需要选择 Git 仓库内的目录/);
+  } finally {
+    await engine.close(); await rm(data, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test('dirty source fails isolated worktree instead of falling back to shared', async () => {
   const data = await temp(); const repo = await gitRepo(); await writeFile(join(repo, 'dirty.txt'), 'dirty');
   const engine = new TaskEngine({ dataDir: data, runner: async () => ({ result: 'bad' }) }); await engine.init();

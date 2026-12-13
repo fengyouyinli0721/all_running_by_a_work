@@ -20,7 +20,7 @@ function json(res, status, value) {
 }
 function fail(statusCode, message) { return Object.assign(new Error(message), { statusCode }); }
 const AGENT_KINDS = new Set(['codex', 'dsh', 'claude']);
-const BRIDGE_FEATURES = Object.freeze(['claude-code', 'directory-picker', 'worktree-preflight']);
+const BRIDGE_FEATURES = Object.freeze(['claude-code', 'directory-picker', 'worktree-preflight', 'retry-worktree-preflight']);
 const AGENT_FIELDS = new Set(['id', 'name', 'kind', 'description', 'model', 'workerId', 'enabled']);
 const DEFAULT_AGENTS = Object.freeze([
   { id: 'codex-main', name: 'Codex', kind: 'codex', description: 'Codex CLI worker', model: null, workerId: null, enabled: true },
@@ -224,7 +224,7 @@ export async function startBridge(options = {}) {
         }
         if (req.method === 'GET' && url.pathname === '/api/health') {
           const health = engine.getHealth ? await engine.getHealth() : {};
-          return json(res, 200, { ...health, service: 'all-running-by-a-work', version: '0.4.1', pid: process.pid, dataDir, url: info.url, maxConcurrency: engine.maxConcurrency, maxConversationTurns: engine.maxConversationTurns });
+          return json(res, 200, { ...health, service: 'all-running-by-a-work', version: '0.4.2', pid: process.pid, dataDir, url: info.url, maxConcurrency: engine.maxConcurrency, maxConversationTurns: engine.maxConversationTurns });
         }
         if (req.method === 'POST' && url.pathname === '/api/browse-directory') {
           const input = await body(req);

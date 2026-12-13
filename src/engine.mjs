@@ -254,6 +254,17 @@ async function git(args, options = {}) {
   return execFileAsync('git', args, { windowsHide: true, maxBuffer: 2 * 1024 * 1024, ...options });
 }
 
+async function gitRepositoryRoot(path) {
+  try {
+    const { stdout } = await git(['-C', path, 'rev-parse', '--show-toplevel'], { timeout: 10_000 });
+    const root = String(stdout || '').trim();
+    if (root) return resolve(root);
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error('找不到 Git CLI，无法创建独立 worktree；请安装 Git，或明确勾选“共享原目录”。');
+  }
+  throw new Error(`默认独立 worktree 需要选择 Git 仓库内的目录；当前目录不是仓库：${path}。请选择实际仓库目录（例如 all_running_by_a_work 子目录），或勾选“共享原目录”。`);
+}
+
 export class TaskEngine extends EventEmitter {
   constructor({ dataDir, maxConcurrency = 3, maxConversationTurns = 90, runner, codexCommand, dshCommand, claudeCommand } = {}) {
     super();
@@ -413,14 +424,7 @@ export class TaskEngine extends EventEmitter {
     if (parent && parent.orchestrationId && parent.orchestrationId !== normalizedOrchestrationId) throw new Error('Child task must use its parent orchestrationId');
     if (!VALID_ISOLATION.has(isolation)) throw new Error("isolation must be 'worktree' or 'shared'");
     const canonical = await canonicalDirectory(cwd);
-    if (isolation === 'worktree') {
-      try {
-        await git(['-C', canonical, 'rev-parse', '--show-toplevel'], { timeout: 10_000 });
-      } catch (error) {
-        if (error?.code === 'ENOENT') throw new Error('找不到 Git CLI，无法创建独立 worktree；请安装 Git，或明确勾选“共享原目录”。');
-        throw new Error(`默认独立 worktree 需要选择 Git 仓库内的目录；当前目录不是仓库：${canonical}。请选择实际仓库目录（例如 all_running_by_a_work 子目录），或勾选“共享原目录”。`);
-      }
-    }
+    if (isolation === 'worktree') await gitRepositoryRoot(canonical);
     this._assertOpen();
     const group = [...this.tasks.values()].filter(task => (task.orchestrationId || task.id) === normalizedOrchestrationId && !task.previousTaskId);
     if (group.length >= 12) throw new Error('An orchestration may contain at most 12 windows');
@@ -542,8 +546,7 @@ export class TaskEngine extends EventEmitter {
       if (!await pathExists(task.executionCwd)) throw new Error(`Previous execution workspace is missing: ${task.executionCwd}`);
       return;
     }
-    const { stdout: rootOut } = await git(['-C', task.cwd, 'rev-parse', '--show-toplevel']);
-    const root = resolve(rootOut.trim());
+    const root = await gitRepositoryRoot(task.cwd);
     const { stdout: dirty } = await git(['-C', root, 'status', '--porcelain', '--untracked-files=all']);
     if (dirty.trim()) throw new Error('Cannot create isolated worktree from a dirty source repository');
     const { stdout: baseOut } = await git(['-C', root, 'rev-parse', 'HEAD']);
