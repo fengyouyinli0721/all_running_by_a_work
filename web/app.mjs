@@ -697,7 +697,7 @@ $('task-form').onsubmit = async event => {
     const leadResult = await dispatchOne(lead.id, leaderPayload, lead.name || lead.id, {
       key: leadKey, orchestrationId, windowIndex: 1, role: 'leader',
     });
-    if (!leadResult.ok) throw new Error('主控窗口创建失败。');
+    if (!leadResult.ok) throw new Error(leadResult.error || '主控窗口创建失败。');
     if ($('title').value === originalTitle) $('title').value = '';
     if ($('prompt').value === originalPrompt) $('prompt').value = '';
     saveDraft(); renderAgents(); $('form-status').textContent = `${lead.name} 主控窗口已提交；要求编队共 ${windowCount} 个窗口，主控会拆分并派发 ${windowCount - 1} 个不同子任务。`;

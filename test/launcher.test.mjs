@@ -87,7 +87,7 @@ test('launcher refuses to reuse a service that predates Claude and directory sel
   };
   await assert.rejects(
     launch({ dataDir, noOpen: true }, { fetch: fetchOldService, spawnProcess: () => { spawned = true; throw new Error('Should not start a second service'); } }),
-    /还不支持 Claude Code 和工作目录弹窗/,
+    /已有服务版本过旧，不支持当前的 Agent 或工作目录检查/,
   );
   assert.equal(spawned, false);
   assert.equal((await bridge.engine.getHealth()).initialized, true);

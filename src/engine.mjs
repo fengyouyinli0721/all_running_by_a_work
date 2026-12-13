@@ -413,6 +413,14 @@ export class TaskEngine extends EventEmitter {
     if (parent && parent.orchestrationId && parent.orchestrationId !== normalizedOrchestrationId) throw new Error('Child task must use its parent orchestrationId');
     if (!VALID_ISOLATION.has(isolation)) throw new Error("isolation must be 'worktree' or 'shared'");
     const canonical = await canonicalDirectory(cwd);
+    if (isolation === 'worktree') {
+      try {
+        await git(['-C', canonical, 'rev-parse', '--show-toplevel'], { timeout: 10_000 });
+      } catch (error) {
+        if (error?.code === 'ENOENT') throw new Error('找不到 Git CLI，无法创建独立 worktree；请安装 Git，或明确勾选“共享原目录”。');
+        throw new Error(`默认独立 worktree 需要选择 Git 仓库内的目录；当前目录不是仓库：${canonical}。请选择实际仓库目录（例如 all_running_by_a_work 子目录），或勾选“共享原目录”。`);
+      }
+    }
     this._assertOpen();
     const group = [...this.tasks.values()].filter(task => (task.orchestrationId || task.id) === normalizedOrchestrationId && !task.previousTaskId);
     if (group.length >= 12) throw new Error('An orchestration may contain at most 12 windows');

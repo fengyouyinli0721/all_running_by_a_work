@@ -93,6 +93,26 @@ test('creates an isolated git worktree and records base commit', async () => {
   await engine.close(); await rm(data, { recursive: true, force: true }); await rm(repo, { recursive: true, force: true });
 });
 
+test('rejects a non-repository worktree directory before queuing a task', async () => {
+  const data = await temp(); const cwd = await temp(); let launched = false;
+  const engine = new TaskEngine({ dataDir: data, runner: async () => { launched = true; return { result: 'unexpected' }; } });
+  await engine.init();
+  try {
+    await assert.rejects(
+      engine.createTask({ prompt: 'select a project', cwd }),
+      error => {
+        assert.match(error.message, /需要选择 Git 仓库内的目录/);
+        assert.match(error.message, /勾选“共享原目录”/);
+        return true;
+      },
+    );
+    assert.equal(engine.snapshot().tasks.length, 0);
+    assert.equal(launched, false);
+  } finally {
+    await engine.close(); await rm(data, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test('dirty source fails isolated worktree instead of falling back to shared', async () => {
   const data = await temp(); const repo = await gitRepo(); await writeFile(join(repo, 'dirty.txt'), 'dirty');
   const engine = new TaskEngine({ dataDir: data, runner: async () => ({ result: 'bad' }) }); await engine.init();

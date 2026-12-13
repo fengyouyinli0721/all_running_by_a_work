@@ -64,6 +64,7 @@ function makeBackend(tasks = []) {
     nextTask: null,
     continueGate: null,
     agentFailures: new Set(),
+    taskCreationError: null,
     taskCounter: 0,
     directoryChoice: null,
     directoryError: null,
@@ -144,6 +145,7 @@ function bootDashboard(backend, { search = '', hash = '#token=test-token', stora
     }
     if (path === '/api/tasks') {
       const payload = JSON.parse(options.body || '{}');
+      if (backend.taskCreationError) return response({ error: backend.taskCreationError }, false);
       if (backend.agentFailures.has(payload.agentId)) return response({ error: `Agent ${payload.agentId} failed` }, false);
       const task = { ...payload, id: `submitted-${++backend.taskCounter}`, status: 'queued' };
       backend.state.tasks.push(task);
@@ -352,6 +354,21 @@ test('creates the chosen DSH leader and asks it to dispatch a four-window team w
   assert.equal(new URL(app.location.href).searchParams.get('task'), 'submitted-1');
   assert.match(app.nodes.get('form-status').textContent, /DSH 主控窗口已提交/);
   assert.equal(app.nodes.get('delegation-count').textContent, '0 个子窗口');
+});
+
+test('shows actionable worktree errors and keeps the task draft', async t => {
+  const backend = makeBackend([]);
+  backend.taskCreationError = '默认独立 worktree 需要选择 Git 仓库内的目录；请选择实际仓库目录，或勾选“共享原目录”。';
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('agents').textContent.includes('Codex'));
+  app.nodes.get('cwd').value = 'C:\\Users\\me\\parent-folder';
+  app.nodes.get('prompt').value = 'inspect the project';
+  await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
+  assert.match(app.nodes.get('form-status').textContent, /需要选择 Git 仓库内的目录/);
+  assert.equal(app.nodes.get('prompt').value, 'inspect the project');
+  assert.equal(app.nodes.get('cwd').value, 'C:\\Users\\me\\parent-folder');
+  assert.equal(backend.state.tasks.length, 0);
 });
 
 test('a controller delegates multiple child windows, inherits its project and exposes child details', async t => {

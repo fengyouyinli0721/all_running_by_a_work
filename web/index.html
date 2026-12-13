@@ -19,7 +19,7 @@
       <form id="task-form">
         <label>任务标题<input id="title" name="title" maxlength="100" placeholder="例如：修复登录页测试"></label>
         <label>最近项目<select id="project-quickpick"><option value="">选择最近使用的项目</option></select></label>
-        <div class="directory-field"><label for="cwd">工作目录</label><div class="directory-input"><input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"><button id="browse-directory" type="button" class="ghost">选择文件夹</button></div><p id="directory-status" class="hint" role="status" aria-live="polite"></p></div>
+        <div class="directory-field"><label for="cwd">工作目录</label><div class="directory-input"><input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"><button id="browse-directory" type="button" class="ghost">选择文件夹</button></div><p class="hint">默认独立 worktree 需要选 Git 仓库内的目录；普通文件夹请在高级设置勾选“共享原目录”。</p><p id="directory-status" class="hint" role="status" aria-live="polite"></p></div>
         <label>给所选 Agent 的指令<textarea id="prompt" name="prompt" required rows="7" maxlength="20000" placeholder="明确写出要完成、验证和交付的内容"></textarea></label>
           <fieldset class="agent-picker-field"><legend>可用子窗口 Agent</legend><div id="agent-picker" class="agent-picker"></div><p class="hint">主控会把任务拆成不同子任务，再从这些 Agent 中挑选子窗口执行。</p></fieldset>
           <div class="row window-controls"><label>编队窗口总数（1–12）<input id="window-count" type="number" min="1" max="12" value="2"></label><label>主控 Agent<select id="lead-agent"></select></label></div>

@@ -132,7 +132,7 @@ test('persists a strict Codex/DSH/Claude agent registry and exposes it in state'
   try {
     const defaults = await request('/api/agents').then(response => response.json());
     assert.deepEqual(defaults.agents.map(agent => agent.kind), ['codex', 'dsh', 'claude']);
-    assert.deepEqual(defaults.features, ['claude-code', 'directory-picker']);
+    assert.deepEqual(defaults.features, ['claude-code', 'directory-picker', 'worktree-preflight']);
     assert.equal((await request('/api/state').then(response => response.json())).agents.length, 3);
 
     const created = await request('/api/agents', { method: 'POST', body: JSON.stringify({ id: 'codex-review', name: 'Review Codex', kind: 'codex', description: 'review metadata', enabled: true }) }).then(response => response.json());
@@ -218,8 +218,8 @@ test('task API records leader and child-window relationships', async () => {
     assert.equal(invalid.status, 404);
     assert.equal((await request({ cwd, prompt: 'bad', isolation: 'shared', windowIndex: 13 })).status, 400);
     const delegated = await fetch(`${instance.info.url}/api/tasks/${lead.id}/delegate`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ tasks: [
-      { prompt: 'child A', agentId: 'codex-main' },
-      { prompt: 'child B', agentId: 'dsh-host' },
+      { prompt: 'child A', agentId: 'codex-main', isolation: 'shared' },
+      { prompt: 'child B', agentId: 'dsh-host', isolation: 'shared' },
     ] }) });
     assert.equal(delegated.status, 201);
     const delegation = await delegated.json();
@@ -229,7 +229,7 @@ test('task API records leader and child-window relationships', async () => {
     assert.equal(children.children.length, 3);
     assert.ok(children.children.every(child => child.orchestrationRole === 'worker'));
     await waitFor(() => instance.engine.getTask(lead.id).status === 'succeeded' && instance.engine.getTask(child.id).status === 'succeeded');
-    const grandchild = await fetch(`${instance.info.url}/api/tasks/${child.id}/delegate`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ tasks: [{ prompt: 'grandchild task', agentId: 'codex-main' }] }) });
+    const grandchild = await fetch(`${instance.info.url}/api/tasks/${child.id}/delegate`, { method: 'POST', headers: { Authorization: `Bearer ${instance.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ tasks: [{ prompt: 'grandchild task', agentId: 'codex-main', isolation: 'shared' }] }) });
     assert.equal(grandchild.status, 201);
     const grandchildId = (await grandchild.json()).results[0].task.id;
     const nextChild = await instance.engine.continueTask(child.id, { prompt: 'child next turn' });

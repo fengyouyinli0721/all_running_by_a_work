@@ -11,7 +11,7 @@
 - Agent 管理：在控制台新增、编辑、启用/停用和删除 Agent 配置，可为每个 Agent 指定 Codex/DSH 通道、默认模型和 worker。
 - DSH Host bundle：注册 `araw_status`、`araw_submit`、`araw_task`、`araw_delegate`、`araw_cancel`、`araw_retry`、`araw_continue` 七个 Agent 工具。
 - 固定数量工作槽位：图形启动器默认 12 个，可通过 `--workers` 在 1–16 之间设置；同一槽位一次执行一个任务。
-- 默认隔离：每个任务从干净 Git HEAD 建立独立 `araw/<task-id>` 分支和 worktree，避免互相覆盖。可在界面或工具参数显式选择共享目录；同一共享目录仍会串行执行。
+- 默认隔离：工作目录必须位于 Git 仓库内，每个任务从干净 Git HEAD 建立独立 `araw/<task-id>` 分支和 worktree，避免互相覆盖；服务会在创建任务前验证仓库路径。普通文件夹请在界面或工具参数显式选择 `shared`；同一共享目录仍会串行执行。
 - 本地持久化：任务状态和最近事件写入用户目录，服务重启不会悄悄重放未完成任务，而会标记为“已中断”；用户可手动重试。
 - Codex JSONL、DSH JSON 与 Claude Code stream-json 输出可实时查看；任务结果和会话 ID 会在运行中持久化。
 - 真正的会话续接：终态任务可继续同一个 Codex thread，保留项目、分支和 worktree。默认每个 thread 最多调用 90 次，之后生成交接提示并开启新 thread；也可随时手动交接。
