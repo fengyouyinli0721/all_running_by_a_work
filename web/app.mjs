@@ -185,7 +185,7 @@ function renderAgents() {
   const agents = Array.isArray(state.agents) ? state.agents : [];
   ensureAgentSelection();
   if (agentSelectionInitialized) selectedAgentIds = new Set([...selectedAgentIds].filter(id => agents.some(agent => agent.id === id && agent.enabled !== false)));
-  $('agent-summary').textContent = `${agents.filter(agent => agent.enabled !== false).length} 个已启用 · ${agents.length} 个配置 · 勾选项会并行派发`;
+  $('agent-summary').textContent = `${agents.filter(agent => agent.enabled !== false).length} 个已启用 · ${agents.length} 个配置`;
   const choices = agents.map(agent => {
     const label = element('label', `agent-choice ${agent.kind || ''}`);
     const input = element('input'); input.type = 'checkbox'; input.value = agent.id; input.checked = selectedAgentIds.has(agent.id); input.disabled = agent.enabled === false;
@@ -198,8 +198,8 @@ function renderAgents() {
   if (!selectedAgents.some(agent => agent.id === selectedLeadAgentId)) selectedLeadAgentId = selectedAgents[0]?.id || '';
   const leadSelect = $('lead-agent');
   const oldLead = leadSelect.value;
-  leadSelect.replaceChildren(...selectedAgents.map(agent => new Option(`${agent.name}（${agentKindNames[agent.kind] || agent.kind}）`, agent.id)));
-  leadSelect.value = selectedAgents.some(agent => agent.id === oldLead) ? oldLead : selectedLeadAgentId;
+  leadSelect.replaceChildren(...enabledAgents.map(agent => new Option(`${agent.name}（${agentKindNames[agent.kind] || agent.kind}）`, agent.id)));
+  leadSelect.value = enabledAgents.some(agent => agent.id === oldLead) ? oldLead : selectedLeadAgentId;
   if (leadSelect.value) selectedLeadAgentId = leadSelect.value;
   const delegatePicker = $('delegate-agent-picker');
   if (delegatePicker) {
@@ -233,11 +233,14 @@ function ensureAgentSelection() {
   let saved;
   try { saved = JSON.parse(storage.get(draftKey))?.agentIds; } catch {}
   const enabledIds = state.agents.filter(agent => agent.enabled !== false).map(agent => agent.id);
-  const initial = Array.isArray(saved) ? saved : enabledIds;
+  const preferredAgent = state.agents.find(agent => agent.id === 'claude-code' && agent.enabled !== false)
+    || state.agents.find(agent => agent.kind === 'codex' && agent.enabled !== false)
+    || state.agents.find(agent => agent.enabled !== false);
+  const initial = Array.isArray(saved) ? saved : (preferredAgent ? [preferredAgent.id] : []);
   selectedAgentIds = new Set(initial.filter(id => enabledIds.includes(id)));
   const savedLead = (() => { try { return JSON.parse(storage.get(draftKey))?.leadAgentId; } catch { return ''; } })();
-  selectedLeadAgentId = savedLead && enabledIds.includes(savedLead) ? savedLead : selectedAgentIds.values().next().value || enabledIds[0] || '';
-  if (!Array.isArray(saved) && selectedAgentIds.size === 0) selectedAgentIds = new Set(enabledIds);
+  selectedLeadAgentId = savedLead && enabledIds.includes(savedLead) ? savedLead : selectedAgentIds.values().next().value || preferredAgent?.id || '';
+  if (selectedLeadAgentId && !selectedAgentIds.size) selectedAgentIds.add(selectedLeadAgentId);
   agentSelectionInitialized = true;
 }
 function renderDispatchResults() {
@@ -523,16 +526,24 @@ async function onAction(event) {
   finally { pendingActions.delete(key); scheduleRender(); }
 }
 function saveDraft() {
-  storage.set(draftKey, JSON.stringify({ title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, agentIds: [...selectedAgentIds], windowCount: $('window-count').value || '1', leadAgentId: selectedLeadAgentId, shared: $('shared').checked }));
+  storage.set(draftKey, JSON.stringify({ version: 2, title: $('title').value, cwd: $('cwd').value, prompt: $('prompt').value, worker: $('worker').value, model: $('model').value, agentIds: [...selectedAgentIds], windowCount: $('window-count').value || '1', leadAgentId: selectedLeadAgentId, shared: $('shared').checked }));
 }
 function restoreDraft() {
   try {
     const draft = JSON.parse(storage.get(draftKey)) || {};
+    if (draft.version !== 2) {
+      draft.version = 2;
+      draft.agentIds = [];
+      delete draft.leadAgentId;
+      draft.windowCount = '1';
+      draft.shared = true;
+      storage.set(draftKey, JSON.stringify(draft));
+    }
     for (const id of ['title', 'cwd', 'prompt', 'model']) $(id).value = draft[id] || '';
     if (Array.isArray(draft.agentIds)) selectedAgentIds = new Set(draft.agentIds);
     $('window-count').value = draft.windowCount || '1';
     if (draft.leadAgentId) selectedLeadAgentId = draft.leadAgentId;
-    $('shared').checked = Boolean(draft.shared);
+    $('shared').checked = draft.shared === undefined ? true : Boolean(draft.shared);
     const worker = draft.worker || workerFilter;
     if (worker) { $('worker').append(new Option(worker, worker)); $('worker').value = worker; }
   } catch {}
@@ -606,7 +617,10 @@ async function connectEvents() {
   } finally { clearTimeout(watchdog); }
 }
 $('project-quickpick').onchange = () => {
-  if ($('project-quickpick').value) $('cwd').value = $('project-quickpick').value;
+  if ($('project-quickpick').value) {
+    $('cwd').value = $('project-quickpick').value;
+    $('shared').checked = true;
+  }
   saveDraft();
 };
 $('browse-directory').onclick = async () => {
@@ -625,8 +639,9 @@ $('browse-directory').onclick = async () => {
     }
     if (typeof selected.path !== 'string' || !selected.path.trim()) throw new Error('服务未返回有效的工作目录');
     $('cwd').value = selected.path;
+    $('shared').checked = true;
     saveDraft();
-    $('directory-status').textContent = '已选择工作目录。';
+    $('directory-status').textContent = '已选择目录；输入任务要求后即可开始。';
   } catch (error) {
     $('directory-status').textContent = `目录选择失败：${error.message}；原工作目录已保留。`;
   } finally {
@@ -707,7 +722,11 @@ $('task-form').onsubmit = async event => {
   } catch (error) { $('form-status').textContent = submissionError(error); }
   finally { submitting = false; $('submit-task').disabled = false; }
 };
-$('lead-agent').onchange = () => { selectedLeadAgentId = $('lead-agent').value; saveDraft(); };
+$('lead-agent').onchange = () => {
+  selectedLeadAgentId = $('lead-agent').value;
+  if (selectedLeadAgentId) selectedAgentIds.add(selectedLeadAgentId);
+  saveDraft(); renderAgents();
+};
 $('delegate-agent-picker').addEventListener('change', event => {
   const input = event.target;
   if (!input?.value) return;

@@ -15,20 +15,25 @@
   <div class="connection-bar"><span id="connection-detail" role="status">正在连接本地共享服务…</span><span id="notice" role="status" aria-live="polite"></span><button id="popup-fallback" class="ghost small" hidden>在本页查看</button></div>
   <main class="layout">
     <section class="panel composer">
-      <div class="panel-head"><h2>提交任务</h2><span class="hint">默认独立 worktree</span></div>
+      <div class="panel-head"><h2>快速开始</h2><span class="hint">选目录、写需求，然后开始</span></div>
       <form id="task-form">
-        <label>任务标题<input id="title" name="title" maxlength="100" placeholder="例如：修复登录页测试"></label>
-        <label>最近项目<select id="project-quickpick"><option value="">选择最近使用的项目</option></select></label>
-        <div class="directory-field"><label for="cwd">工作目录</label><div class="directory-input"><input id="cwd" name="cwd" required placeholder="C:\\projects\\your-repo"><button id="browse-directory" type="button" class="ghost">选择文件夹</button></div><p class="hint">默认独立 worktree 需要选 Git 仓库内的目录；普通文件夹请在高级设置勾选“共享原目录”。</p><p id="directory-status" class="hint" role="status" aria-live="polite"></p></div>
-        <label>给所选 Agent 的指令<textarea id="prompt" name="prompt" required rows="7" maxlength="20000" placeholder="明确写出要完成、验证和交付的内容"></textarea></label>
-          <fieldset class="agent-picker-field"><legend>可用子窗口 Agent</legend><div id="agent-picker" class="agent-picker"></div><p class="hint">主控会把任务拆成不同子任务，再从这些 Agent 中挑选子窗口执行。</p></fieldset>
-          <div class="row window-controls"><label>编队窗口总数（1–12）<input id="window-count" type="number" min="1" max="12" value="2"></label><label>主控 Agent<select id="lead-agent"></select></label></div>
-          <div id="dispatch-results" class="dispatch-results" role="status" aria-live="polite" hidden></div>
-        <details class="advanced-options"><summary>高级设置</summary><div class="row"><label>指定槽位<select id="worker" name="worker"><option value="">自动分配</option></select></label><label>Codex / Claude 模型<input id="model" name="model" maxlength="100" placeholder="沿用 Agent 配置"></label></div>
-        <label class="check"><input id="shared" type="checkbox"> 共享原目录（仅在任务不会同时改文件时使用）</label>
-        <p class="hint">DSH 使用 headless profile 的模型配置；指定同一槽位或共享目录时按顺序执行。</p></details>
-        <button id="submit-task" class="primary" type="submit">创建主控并派发编队</button><span id="form-status" class="form-status" role="status"></span>
-        <p class="hint">草稿保留在本窗口；提交后保留目录、槽位与模型。</p>
+        <label>使用哪个 Agent<select id="lead-agent"></select></label>
+        <div class="directory-field"><label for="cwd">工作目录</label><div class="directory-input"><input id="cwd" name="cwd" required placeholder="选择项目文件夹"><button id="browse-directory" type="button" class="ghost">选择文件夹</button></div><p class="hint">支持普通文件夹和 Git 仓库；默认直接在这里工作。</p><p id="directory-status" class="hint" role="status" aria-live="polite"></p></div>
+        <label>告诉 Agent 要做什么<textarea id="prompt" name="prompt" required rows="6" maxlength="20000" placeholder="例如：先检查项目并修复登录页的报错，完成后运行相关测试"></textarea></label>
+        <label class="check"><input id="shared" type="checkbox" checked> 直接在所选目录工作</label>
+        <details class="advanced-options orchestration-options"><summary>并行编队（可选）</summary>
+          <fieldset class="agent-picker-field"><legend>允许主控调用的 Agent</legend><div id="agent-picker" class="agent-picker"></div><p class="hint">设窗口数大于 1 后，主控可拆分任务并委派给已勾选的 Agent。</p></fieldset>
+          <label>窗口总数（1–12）<input id="window-count" type="number" min="1" max="12" value="1"></label>
+        </details>
+        <details class="advanced-options"><summary>其他设置</summary>
+          <label>任务标题<input id="title" name="title" maxlength="100" placeholder="默认从指令生成"></label>
+          <label>最近使用的项目<select id="project-quickpick"><option value="">选择最近使用的项目</option></select></label>
+          <div class="row"><label>指定槽位<select id="worker" name="worker"><option value="">自动分配</option></select></label><label>Codex / Claude 模型<input id="model" name="model" maxlength="100" placeholder="沿用 Agent 配置"></label></div>
+          <p class="hint">关闭“直接在所选目录工作”会使用独立 Git worktree，适合并行修改同一个仓库。</p>
+        </details>
+        <div id="dispatch-results" class="dispatch-results" role="status" aria-live="polite" hidden></div>
+        <button id="submit-task" class="primary" type="submit">开始工作</button><span id="form-status" class="form-status" role="status"></span>
+        <p class="hint">草稿保留在本窗口；开始后可在右侧查看实时进度和结果。</p>
       </form>
       <section class="agent-panel" aria-labelledby="agent-title">
         <div class="panel-head">

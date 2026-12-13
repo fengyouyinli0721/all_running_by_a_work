@@ -313,7 +313,8 @@ test('continuation preserves edits made while the request is pending and sends t
 
 test('submits one selected leader and gives it a distinct-task plan for selected Codex and DSH agents', async t => {
   const backend = makeBackend([]);
-  const app = bootDashboard(backend);
+  const storageData = new Map([['araw.draft', JSON.stringify({ version: 2, agentIds: ['codex-main', 'dsh-host'], leadAgentId: 'codex-main', windowCount: '2', shared: true })]]);
+  const app = bootDashboard(backend, { storageData });
   t.after(() => app.dispose());
   await waitFor(() => app.nodes.get('agents').textContent.includes('Codex') && app.nodes.get('agents').textContent.includes('DSH'));
   app.nodes.get('cwd').value = 'C:\\projects\\demo';
@@ -364,6 +365,7 @@ test('shows actionable worktree errors and keeps the task draft', async t => {
   await waitFor(() => app.nodes.get('agents').textContent.includes('Codex'));
   app.nodes.get('cwd').value = 'C:\\Users\\me\\parent-folder';
   app.nodes.get('prompt').value = 'inspect the project';
+  app.nodes.get('shared').checked = false;
   await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
   assert.match(app.nodes.get('form-status').textContent, /需要选择 Git 仓库内的目录/);
   assert.equal(app.nodes.get('prompt').value, 'inspect the project');
@@ -412,7 +414,7 @@ test('shows Claude Code as a selectable leader and routes tasks to its backend',
   const storageData = new Map([['araw.draft', JSON.stringify({ agentIds: ['claude-code'], leadAgentId: 'claude-code' })]]);
   const app = bootDashboard(backend, { storageData });
   t.after(() => app.dispose());
-  await waitFor(() => app.nodes.get('lead-agent').options.length === 1 && app.nodes.get('claude-health').textContent.includes('Claude Code test'));
+  await waitFor(() => app.nodes.get('lead-agent').options.length === 3 && app.nodes.get('claude-health').textContent.includes('Claude Code test'));
   assert.equal(app.nodes.get('lead-agent').value, 'claude-code');
   assert.match(app.nodes.get('agents').textContent, /Claude Code/);
   app.nodes.get('cwd').value = 'C:\\projects\\claude';
@@ -425,6 +427,27 @@ test('shows Claude Code as a selectable leader and routes tasks to its backend',
   assert.equal(payload.agentId, 'claude-code');
   assert.equal(payload.orchestrationRole, 'leader');
   assert.equal(payload.cwd, 'C:\\projects\\claude');
+});
+
+test('defaults to one Claude Code window working directly in an ordinary folder', async t => {
+  const backend = makeBackend([]);
+  backend.state.agents.push({ id: 'claude-code', name: 'Claude Code', kind: 'claude', description: 'Claude CLI worker', enabled: true });
+  const app = bootDashboard(backend);
+  t.after(() => app.dispose());
+  await waitFor(() => app.nodes.get('lead-agent').options.length === 3);
+  assert.equal(app.nodes.get('lead-agent').value, 'claude-code');
+  assert.equal(app.nodes.get('window-count').value, '1');
+  assert.equal(app.nodes.get('shared').checked, true);
+  assert.deepEqual(app.nodes.get('agent-picker').children.filter(label => label.children[0]?.checked).map(label => label.children[0].value), ['claude-code']);
+  app.nodes.get('cwd').value = 'C:\\Users\\me\\ordinary-folder';
+  app.nodes.get('prompt').value = '检查项目并修复启动时报错';
+  await app.nodes.get('task-form').onsubmit({ preventDefault() {} });
+  const request = backend.requests.find(item => item.path === '/api/tasks');
+  assert.ok(request);
+  const payload = JSON.parse(request.options.body);
+  assert.equal(payload.agentId, 'claude-code');
+  assert.equal(payload.isolation, 'shared');
+  assert.equal(payload.cwd, 'C:\\Users\\me\\ordinary-folder');
 });
 
 test('adds a Claude Code agent through the channel picker and allows its model setting', async t => {
@@ -459,6 +482,7 @@ test('directory picker accepts a selected folder and saves it in this window dra
   assert.equal(app.nodes.get('browse-directory').disabled, false);
   assert.equal(app.nodes.get('cwd').value, backend.directoryChoice);
   assert.match(app.nodes.get('directory-status').textContent, /已选择/);
+  assert.equal(app.nodes.get('shared').checked, true);
   assert.equal(JSON.parse(app.storageData.get('araw.draft')).cwd, backend.directoryChoice);
 });
 

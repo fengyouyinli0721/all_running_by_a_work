@@ -11,7 +11,7 @@
 - Agent 管理：在控制台新增、编辑、启用/停用和删除 Agent 配置，可为每个 Agent 指定 Codex/DSH 通道、默认模型和 worker。
 - DSH Host bundle：注册 `araw_status`、`araw_submit`、`araw_task`、`araw_delegate`、`araw_cancel`、`araw_retry`、`araw_continue` 七个 Agent 工具。
 - 固定数量工作槽位：图形启动器默认 12 个，可通过 `--workers` 在 1–16 之间设置；同一槽位一次执行一个任务。
-- 默认隔离：工作目录必须位于 Git 仓库内，每个任务从干净 Git HEAD 建立独立 `araw/<task-id>` 分支和 worktree，避免互相覆盖；服务会在创建任务前验证仓库路径。普通文件夹请在界面或工具参数显式选择 `shared`；同一共享目录仍会串行执行。
+- CLI 与工具默认隔离：工作目录必须位于 Git 仓库内，每个任务从干净 Git HEAD 建立独立 `araw/<task-id>` 分支和 worktree，避免互相覆盖；服务会在创建任务前验证仓库路径。图形界面的快速开始默认在所选目录直接工作，因此普通文件夹也能使用；同一共享目录仍会串行执行。
 - 本地持久化：任务状态和最近事件写入用户目录，服务重启不会悄悄重放未完成任务，而会标记为“已中断”；用户可手动重试。
 - Codex JSONL、DSH JSON 与 Claude Code stream-json 输出可实时查看；任务结果和会话 ID 会在运行中持久化。
 - 真正的会话续接：终态任务可继续同一个 Codex thread，保留项目、分支和 worktree。默认每个 thread 最多调用 90 次，之后生成交接提示并开启新 thread；也可随时手动交接。
@@ -30,7 +30,7 @@ Codex 和 Claude Code 使用各自本机已配置的账户与配置。仓库不�
 
 ## Windows 快速开始
 
-双击项目根目录的 **`Start-Command-Center.cmd`**。它会在后台启动服务并打开图形指挥台；已有新版服务时直接复用。选择工作目录旁的“选择文件夹”可弹出系统目录选择器；之后选择 Agent、输入指令并提交。点击“＋新增 Agent”可添加 Codex、DSH 或 Claude Code Agent，配置会在窗口间共享并在重启后保留。
+双击项目根目录的 **`Start-Command-Center.cmd`**。它会在后台启动服务并打开图形指挥台；已有新版服务时直接复用。在“快速开始”中选择文件夹、写下任务要求并点击“开始工作”；默认使用 Claude Code（不可用时选 Codex），直接在所选目录执行。并行编队可展开后启用；点击“＋新增 Agent”可添加 Codex、DSH 或 Claude Code Agent，配置会在窗口间共享并在重启后保留。
 
 若需要手动启动或排查问题：
 
@@ -58,7 +58,7 @@ node .\src\cli.mjs doctor
 
 `open --windows 3` 会打开三个按 worker 筛选的控制台。浏览器可按其设置打开为标签页；界面中的“独立窗口”按钮也可打开单个 worker 或任务。
 
-控制台默认包含三个 Agent：`codex-main` 使用 Codex CLI，`dsh-host` 使用本机 DSH 的 headless JSON runner，`claude-code` 使用 Claude Code CLI。Agent 配置持久化在 `%USERPROFILE%\.all-running-by-a-work\agents.json`；可在一次编队中选择多个 Agent 作为不同工作窗口。DSH Agent 要求本机可执行 `dsh --profile headless --json`；找不到时可设置 `DSH_CLI_PATH` 指向 DSH CLI 或其 `lib/bin.js`。
+控制台默认包含三个 Agent：`codex-main` 使用 Codex CLI，`dsh-host` 使用本机 DSH 的 headless JSON runner，`claude-code` 使用 Claude Code CLI。图形界面快速开始默认使用一个 Claude Code 窗口；“并行编队”中可增加窗口并选择其他 Agent。Agent 配置持久化在 `%USERPROFILE%\.all-running-by-a-work\agents.json`。DSH Agent 要求本机可执行 `dsh --profile headless --json`；找不到时可设置 `DSH_CLI_PATH` 指向 DSH CLI 或其 `lib/bin.js`。
 
 DSH CLI 使用自己 `headless` profile 的账户、工具及模型，不会复制 DSH 桌面聊天的隐藏上下文。当前 DSH CLI 版本需要 Node.js 24.9+；仅使用 Codex 队列时服务仍支持 Node.js 22+。各 Agent 会话 ID 保存在任务的 `threadId` 字段，详情中的“提交下一轮”可继续同一会话。模型覆盖可用于 Codex 与 Claude Code。
 
